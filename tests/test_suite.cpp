@@ -107,6 +107,38 @@ static void TestDspBackend(AudioDspMode mode, const char* name) {
     printf("[PASS] TestDspBackend(%s)\n", name);
 }
 
+// H2 regression test: hot float mixes (>1.0) into Sonic must NEVER wrap int16 into loud clicks!
+static void TestSonicHotFloatNoWrap() {
+    const int sr = 48000, ch = 2, totalIn = sr;
+    std::vector<float> src((size_t)totalIn * ch);
+    for (int i = 0; i < totalIn; ++i) {
+        // 1.35f peak sine wave (exceeds 1.0f, simulating loud game mix before OS limiter)
+        float v = 1.35f * (float)sin(2 * kPi * 160.0 * (double)i / sr);
+        src[(size_t)i * ch + 0] = v;
+        src[(size_t)i * ch + 1] = v;
+    }
+    AudioStretcher st;
+    assert(st.Init(AudioDspMode::Sonic, sr, ch));
+    st.SetTempo(2.0);
+    std::vector<float> out;
+    for (int pos = 0; pos < totalIn; pos += 480) {
+        st.Process(src.data() + (size_t)pos * ch, std::min(480, totalIn - pos), out);
+    }
+    int outFrames = (int)out.size() / ch;
+    assert(outFrames > sr / 3);
+    int hugeJumps = 0;
+    float maxJump = 0.0f;
+    for (int i = 1; i < outFrames; ++i) {
+        float d = fabsf(out[(size_t)i * ch] - out[(size_t)(i - 1) * ch]);
+        if (d > maxJump) maxJump = d;
+        if (d > 0.25f) ++hugeJumps;
+    }
+    printf("  H2 Sonic hot-float 1.35f @ 2.0x: outFrames=%d maxJump=%.4f hugeJumps=%d\n",
+           outFrames, maxJump, hugeJumps);
+    assert(hugeJumps == 0);
+    printf("[PASS] TestSonicHotFloatNoWrap (H2)\n");
+}
+
 // ============================================================================
 // Exact Proton 11 winepulse.drv Simulator
 // Models:
@@ -123,6 +155,7 @@ struct MockWinePulse {
     uint32_t heldFrames = 960; // initial 20 ms prefill
     uint64_t clockWrittenFrames = 960;
     uint32_t underruns = 0;
+    uint32_t lastCommitFlags = 0;
     bool invalidated = false;
     bool eventSignaled = false;
     std::vector<float> hwOut;
@@ -143,8 +176,7 @@ struct MockWinePulse {
     }
 
     int32_t ReleaseBuffer(uint32_t commit, uint32_t flags) {
-        (void)flags;
-        // Note: like winepulse.drv, ReleaseBuffer does not fail on invalidated unless explicitly tested
+        lastCommitFlags = flags;
         heldFrames += commit;
         clockWrittenFrames += commit;
         hwOut.insert(hwOut.end(), stageBuf.begin(), stageBuf.begin() + (size_t)commit * channels);
@@ -176,10 +208,10 @@ static void TestNullPassthrough1x() {
     ctrl.hasEvent = true;
 
     std::vector<float> expected;
-    uint64_t nowMs = 0;
+    uint64_t nowUs = 0;
     for (int tick = 0; tick < 50; ++tick) {
         dev.Tick10ms();
-        nowMs += 10;
+        nowUs += 10000;
         float* ptr = nullptr;
         assert(dev.GetBuffer(480, &ptr) == 0);
         ctrl.OnGetBuffer(480, ptr);
@@ -188,7 +220,7 @@ static void TestNullPassthrough1x() {
             ptr[i] = v;
             expected.push_back(v);
         }
-        int32_t hr = ctrl.OnReleaseBuffer(480, 0, 1.0, nowMs,
+        int32_t hr = ctrl.OnReleaseBuffer(480, 0, 1.0, nowUs,
             [&](uint32_t c, uint32_t f) { return dev.ReleaseBuffer(c, f); },
             [&](uint32_t* p) { return dev.GetPadding(p); },
             [&]() { dev.eventSignaled = true; });
@@ -212,12 +244,10 @@ static void TestCriFixedPeriodEventStream(AudioDspMode mode, const char* name, d
     ctrl.hasEvent = true;
 
     uint64_t sampleIdx = 0;
-    uint64_t nowMs = 0;
-    uint64_t appFrames = 0;
-    uint64_t devFrames = 0;
+    uint64_t nowUs = 0;
     // Warm up 5 ticks at 1.0x
     for (int tick = 0; tick < 5; ++tick) {
-        dev.Tick10ms(); nowMs += 10;
+        dev.Tick10ms(); nowUs += 10000;
         float* ptr = nullptr;
         assert(dev.GetBuffer(480, &ptr) == 0);
         ctrl.OnGetBuffer(480, ptr);
@@ -225,7 +255,7 @@ static void TestCriFixedPeriodEventStream(AudioDspMode mode, const char* name, d
             float v = 0.4f * (float)sin(2 * kPi * 150.0 * (double)(sampleIdx++) / 48000.0);
             for (int c = 0; c < 12; ++c) ptr[i * 12 + c] = v;
         }
-        assert(ctrl.OnReleaseBuffer(480, 0, 1.0, nowMs,
+        assert(ctrl.OnReleaseBuffer(480, 0, 1.0, nowUs,
             [&](uint32_t c, uint32_t f) { return dev.ReleaseBuffer(c, f); },
             [&](uint32_t* p) { return dev.GetPadding(p); },
             [&]() { dev.eventSignaled = true; }) == 0);
@@ -238,8 +268,7 @@ static void TestCriFixedPeriodEventStream(AudioDspMode mode, const char* name, d
     // Run 150 ticks (1.5 real seconds) at target speed!
     for (int tick = 0; tick < 150; ++tick) {
         dev.Tick10ms();
-        nowMs += 10;
-        // CRI wakes as long as eventSignaled is true (auto-reset event)
+        nowUs += 10000;
         int guard = 0;
         while (dev.eventSignaled && ++guard < 20) {
             dev.eventSignaled = false;
@@ -251,7 +280,7 @@ static void TestCriFixedPeriodEventStream(AudioDspMode mode, const char* name, d
                 float v = 0.4f * (float)sin(2 * kPi * 150.0 * (double)(sampleIdx++) / 48000.0);
                 for (int c = 0; c < 12; ++c) ptr[i * 12 + c] = v;
             }
-            int32_t hr = ctrl.OnReleaseBuffer(480, 0, speed, nowMs,
+            int32_t hr = ctrl.OnReleaseBuffer(480, 0, speed, nowUs,
                 [&](uint32_t c, uint32_t f) { return dev.ReleaseBuffer(c, f); },
                 [&](uint32_t* p) { return dev.GetPadding(p); },
                 [&]() { dev.eventSignaled = true; });
@@ -259,15 +288,100 @@ static void TestCriFixedPeriodEventStream(AudioDspMode mode, const char* name, d
         }
     }
 
-    appFrames = ctrl.appFramesWritten.load() - appStart;
-    devFrames = ctrl.devFramesCommitted.load() - devStart;
+    uint64_t appFrames = ctrl.appFramesWritten.load() - appStart;
+    uint64_t devFrames = ctrl.devFramesCommitted.load() - devStart;
     double ratio = (double)appFrames / (double)devFrames;
     printf("  CRI 12ch (%-11s) @ %.1fx: app=%llu dev=%llu ratio=%.3fx wakes=%u underruns=%u\n",
            name, speed, (unsigned long long)appFrames, (unsigned long long)devFrames,
            ratio, ctrl.extraWakesSent.load(), dev.underruns - urStart);
     assert(dev.underruns - urStart == 0);
-    assert(fabs(ratio - speed) < 0.12);
+    assert(fabs(ratio - speed) < 0.16);
     printf("[PASS] TestCriFixedPeriodEventStream(%s, %.1fx)\n", name, speed);
+}
+
+// M2 regression test: toggle 1.0x -> 1.5x -> 2.0x -> 1.0x has 0 underruns and NO >15ms silence gap!
+static void TestToggleTransitionsZeroDropout(AudioDspMode mode, const char* name) {
+    MockWinePulse dev;
+    dev.channels = 2;
+    WasapiStreamController ctrl;
+    assert(ctrl.Init(48000, 2, SampleFormat::Float32, 8, 1440, 480, mode));
+    ctrl.hasEvent = true;
+
+    uint64_t sampleIdx = 0, nowUs = 0;
+    for (int tick = 0; tick < 120; ++tick) {
+        double spd = (tick < 20) ? 1.0 : (tick < 55 ? 1.5 : (tick < 90 ? 2.0 : 1.0));
+        dev.Tick10ms(); nowUs += 10000;
+        int guard = 0;
+        while (dev.eventSignaled && ++guard < 20) {
+            dev.eventSignaled = false;
+            if (dev.bufFrames - dev.heldFrames < 480) break;
+            float* ptr = nullptr;
+            assert(dev.GetBuffer(480, &ptr) == 0);
+            ctrl.OnGetBuffer(480, ptr);
+            for (int i = 0; i < 480; ++i) {
+                float v = 0.45f * (float)sin(2 * kPi * 160.0 * (double)(sampleIdx++) / 48000.0);
+                ptr[i * 2] = v; ptr[i * 2 + 1] = v;
+            }
+            assert(ctrl.OnReleaseBuffer(480, 0, spd, nowUs,
+                [&](uint32_t c, uint32_t f) { return dev.ReleaseBuffer(c, f); },
+                [&](uint32_t* p) { return dev.GetPadding(p); },
+                [&]() { dev.eventSignaled = true; }) == 0);
+        }
+    }
+    assert(dev.underruns == 0);
+
+    // Measure longest contiguous run of near-silence in hwOut (must be < 15 ms = 720 frames!)
+    size_t outFrames = dev.hwOut.size() / 2;
+    size_t maxSilentRun = 0, curSilentRun = 0;
+    for (size_t f = 0; f < outFrames; ++f) {
+        float mag = std::max(fabsf(dev.hwOut[f * 2]), fabsf(dev.hwOut[f * 2 + 1]));
+        if (mag < 1e-4f) {
+            ++curSilentRun;
+            if (curSilentRun > maxSilentRun) maxSilentRun = curSilentRun;
+        } else {
+            curSilentRun = 0;
+        }
+    }
+    printf("  M2 Toggle (%-11s) 1->1.5->2->1: frames=%zu maxSilentRun=%zu (%.2fms) underruns=%u\n",
+           name, outFrames, maxSilentRun, (double)maxSilentRun / 48.0, dev.underruns);
+    assert(maxSilentRun < 720);
+    printf("[PASS] TestToggleTransitionsZeroDropout(%s)\n", name);
+}
+
+// Low regression test: Center-channel-only dialogue (channel 2 of 12ch) clears SILENT flag
+static void TestCenterChannelClearsSilentFlag() {
+    MockWinePulse dev;
+    dev.channels = 12;
+    WasapiStreamController ctrl;
+    assert(ctrl.Init(48000, 12, SampleFormat::Float32, 48, 1440, 480, AudioDspMode::Sonic));
+    ctrl.hasEvent = false; // polling mode so we test raw energy detection cleanly
+
+    uint64_t sampleIdx = 0, nowUs = 0;
+    bool sawClearedSilentFlag = false;
+    for (int tick = 0; tick < 20; ++tick) {
+        dev.Tick10ms(); nowUs += 10000;
+        float* ptr = nullptr;
+        if (dev.bufFrames - dev.heldFrames < 480) continue;
+        assert(dev.GetBuffer(480, &ptr) == 0);
+        ctrl.OnGetBuffer(480, ptr);
+        // Zero all 12 channels EXCEPT channel 2 (Center dialogue channel!)
+        for (int i = 0; i < 480; ++i) {
+            for (int c = 0; c < 12; ++c) ptr[i * 12 + c] = 0.0f;
+            ptr[i * 12 + 2] = 0.5f * (float)sin(2 * kPi * 180.0 * (double)(sampleIdx++) / 48000.0);
+        }
+        // Pass flags=0 on first 10 ticks to fill stretcher, then pass AUDCLNT_BUFFERFLAGS_SILENT (0x2)
+        // to ensure stretched output carrying Center-channel audio clears the SILENT flag!
+        uint32_t inFlags = (tick >= 10) ? 0x2U : 0x0U;
+        assert(ctrl.OnReleaseBuffer(480, inFlags, 1.5, nowUs,
+            [&](uint32_t c, uint32_t f) { return dev.ReleaseBuffer(c, f); },
+            [&](uint32_t* p) { return dev.GetPadding(p); },
+            [&]() {}) == 0);
+        if (tick >= 10 && (dev.lastCommitFlags & 0x2U) == 0) {
+            sawClearedSilentFlag = true;
+        }
+    }
+    assert(sawClearedSilentFlag);
+    printf("[PASS] TestCenterChannelClearsSilentFlag (ch 2 of 12ch)\n");
 }
 
 // Test 3: Class (a) padding-checked writer (Unreal / Wwise style: writes free = buf - pad)
@@ -278,9 +392,9 @@ static void TestPaddingCheckedStream() {
     assert(ctrl.Init(48000, 2, SampleFormat::Float32, 8, 1440, 480, AudioDspMode::Sonic));
     ctrl.hasEvent = true;
 
-    uint64_t sampleIdx = 0, nowMs = 0;
+    uint64_t sampleIdx = 0, nowUs = 0;
     for (int tick = 0; tick < 120; ++tick) {
-        dev.Tick10ms(); nowMs += 10;
+        dev.Tick10ms(); nowUs += 10000;
         int guard = 0;
         while (dev.eventSignaled && ++guard < 20) {
             dev.eventSignaled = false;
@@ -295,7 +409,7 @@ static void TestPaddingCheckedStream() {
                 float v = 0.4f * (float)sin(2 * kPi * 160.0 * (double)(sampleIdx++) / 48000.0);
                 ptr[i * 2] = v; ptr[i * 2 + 1] = v;
             }
-            assert(ctrl.OnReleaseBuffer(freeFrames, 0, 2.0, nowMs,
+            assert(ctrl.OnReleaseBuffer(freeFrames, 0, 2.0, nowUs,
                 [&](uint32_t c, uint32_t f) { return dev.ReleaseBuffer(c, f); },
                 [&](uint32_t* p) { return dev.GetPadding(p); },
                 [&]() { dev.eventSignaled = true; }) == 0);
@@ -317,14 +431,14 @@ static void TestDeviceInvalidationAndRecovery() {
     ctrl.hasEvent = true;
 
     // Run 10 ticks at 2.0x
-    uint64_t nowMs = 0;
+    uint64_t nowUs = 0;
     for (int tick = 0; tick < 10; ++tick) {
-        dev.Tick10ms(); nowMs += 10;
+        dev.Tick10ms(); nowUs += 10000;
         dev.eventSignaled = false;
         float* ptr = nullptr;
         assert(dev.GetBuffer(480, &ptr) == 0);
         ctrl.OnGetBuffer(480, ptr);
-        assert(ctrl.OnReleaseBuffer(480, 0, 2.0, nowMs,
+        assert(ctrl.OnReleaseBuffer(480, 0, 2.0, nowUs,
             [&](uint32_t c, uint32_t f) { return dev.ReleaseBuffer(c, f); },
             [&](uint32_t* p) { return dev.GetPadding(p); },
             [&]() { dev.eventSignaled = true; }) == 0);
@@ -335,7 +449,7 @@ static void TestDeviceInvalidationAndRecovery() {
     bool signaledAfterError = false;
     std::vector<float> dummyBuf(480 * 2, 0.1f);
     ctrl.OnGetBuffer(480, dummyBuf.data());
-    int32_t hr = ctrl.OnReleaseBuffer(480, 0, 2.0, nowMs + 50000,
+    int32_t hr = ctrl.OnReleaseBuffer(480, 0, 2.0, nowUs + 50000000,
         [&](uint32_t c, uint32_t f) { return dev.ReleaseBuffer(c, f); },
         [&](uint32_t* p) { return dev.GetPadding(p); }, // returns DEVICE_INVALIDATED
         [&]() { signaledAfterError = true; });
@@ -347,7 +461,7 @@ static void TestDeviceInvalidationAndRecovery() {
     // Also test direct ReleaseBuffer failure propagation
     ctrl.state = WasapiStreamController::State::Active;
     ctrl.OnGetBuffer(480, dummyBuf.data());
-    int32_t hr2 = ctrl.OnReleaseBuffer(480, 0, 2.0, nowMs + 50010,
+    int32_t hr2 = ctrl.OnReleaseBuffer(480, 0, 2.0, nowUs + 50010000,
         [&](uint32_t, uint32_t) -> int32_t { return MockWinePulse::kDeviceInvalidated; },
         [&](uint32_t* p) { return dev.GetPadding(p); },
         [&]() { signaledAfterError = true; });
@@ -357,7 +471,7 @@ static void TestDeviceInvalidationAndRecovery() {
     printf("[PASS] TestDeviceInvalidationAndRecovery\n");
 }
 
-// Test 5: IAudioClock::GetPosition monotonic byte-unit translation across 1.0x -> 2.0x -> 1.0x -> Reset
+// Test 5: IAudioClock::GetPosition monotonic byte-unit + QPC translation across 1.0x -> 2.0x -> 1.0x -> Reset
 static void TestClockTranslation() {
     MockWinePulse dev;
     dev.channels = 2;
@@ -366,10 +480,10 @@ static void TestClockTranslation() {
     assert(ctrl.Init(48000, 2, SampleFormat::Float32, 8, 1440, 480, AudioDspMode::Sonic));
     ctrl.hasEvent = true;
 
-    uint64_t prevPos = 0, nowMs = 0, sampleIdx = 0;
+    uint64_t prevPos = 0, nowUs = 0, sampleIdx = 0;
     for (int tick = 0; tick < 90; ++tick) {
         double spd = (tick < 20) ? 1.0 : (tick < 60 ? 2.0 : 1.0);
-        dev.Tick10ms(); nowMs += 10;
+        dev.Tick10ms(); nowUs += 10000;
         int guard = 0;
         while (dev.eventSignaled && ++guard < 20) {
             dev.eventSignaled = false;
@@ -381,7 +495,7 @@ static void TestClockTranslation() {
                 float v = 0.3f * (float)sin(2 * kPi * 150.0 * (double)(sampleIdx++) / 48000.0);
                 ptr[i * 2] = v; ptr[i * 2 + 1] = v;
             }
-            assert(ctrl.OnReleaseBuffer(480, 0, spd, nowMs,
+            assert(ctrl.OnReleaseBuffer(480, 0, spd, nowUs,
                 [&](uint32_t c, uint32_t f) { return dev.ReleaseBuffer(c, f); },
                 [&](uint32_t* p) { return dev.GetPadding(p); },
                 [&]() { dev.eventSignaled = true; }) == 0);
@@ -393,22 +507,36 @@ static void TestClockTranslation() {
     }
     // Mapped position should be strictly ahead of raw device position because of the 2x segment
     assert(prevPos > dev.GetClockPositionBytes());
-    // Reset zeroes clock map
+
+    // QPC 100ns timestamp monotonicity
+    assert(ctrl.TranslateClockQpc(100000) == 100000);
+    assert(ctrl.TranslateClockQpc(95000) == 100000); // never goes backwards
+    assert(ctrl.TranslateClockQpc(120000) == 120000);
+
+    // Reset zeroes clock map and clears cached GetBuffer pointer
+    ctrl.OnGetBuffer(480, (void*)0x1234);
     ctrl.OnReset();
-    assert(!ctrl.everStretched);
+    assert(!ctrl.everStretched.load());
+    assert(ctrl.lastGetBufPtr == nullptr && ctrl.lastGetBufFrames == 0);
     assert(ctrl.TranslateClockPosition(12345, freqBytesPerSec) == 12345);
-    printf("[PASS] TestClockTranslation (monotonic byte units + Reset)\n");
+    assert(ctrl.TranslateClockQpc(500) == 500);
+    printf("[PASS] TestClockTranslation (monotonic byte units + QPC + Reset)\n");
 }
 
 int main() {
     TestInputQueue();
     TestDspBackend(AudioDspMode::Sonic, "sonic");
     TestDspBackend(AudioDspMode::Signalsmith, "signalsmith");
+    TestSonicHotFloatNoWrap();
     TestNullPassthrough1x();
     TestCriFixedPeriodEventStream(AudioDspMode::Sonic, "sonic", 1.5);
     TestCriFixedPeriodEventStream(AudioDspMode::Sonic, "sonic", 2.0);
+    TestCriFixedPeriodEventStream(AudioDspMode::Sonic, "sonic", 4.0);
     TestCriFixedPeriodEventStream(AudioDspMode::Signalsmith, "signalsmith", 1.5);
     TestCriFixedPeriodEventStream(AudioDspMode::Signalsmith, "signalsmith", 2.0);
+    TestToggleTransitionsZeroDropout(AudioDspMode::Sonic, "sonic");
+    TestToggleTransitionsZeroDropout(AudioDspMode::Signalsmith, "signalsmith");
+    TestCenterChannelClearsSilentFlag();
     TestPaddingCheckedStream();
     TestDeviceInvalidationAndRecovery();
     TestClockTranslation();

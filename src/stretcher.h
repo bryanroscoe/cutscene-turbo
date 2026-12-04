@@ -43,6 +43,7 @@ public:
             if (!m_sonic) return false;
             sonicSetQuality(m_sonic, 1);
             sonicSetSpeed(m_sonic, 1.0f);
+            m_sonicInScratch.resize((size_t)4096 * (size_t)channels);
             m_pullScratch.resize((size_t)4096 * (size_t)channels);
             return true;
         }
@@ -111,7 +112,18 @@ public:
         if (m_mode == AudioDspMode::Sonic) {
             if (!m_sonic) return 0;
             sonicSetSpeed(m_sonic, (float)m_speed);
-            if (!sonicWriteFloatToStream(m_sonic, inInterleaved, numFrames))
+            // H2 fix: sonic converts float -> int16 via (*samples * 32767.0f) with no clamp,
+            // so hot game float mixes (>1.0) wrap and click. Scale by 0.5 (+6 dB headroom)
+            // and clamp to [-1, 1] before writing, then scale back by 2.0 on read.
+            size_t inSamples = (size_t)numFrames * (size_t)m_channels;
+            if (m_sonicInScratch.size() < inSamples) m_sonicInScratch.resize(inSamples);
+            for (size_t i = 0; i < inSamples; ++i) {
+                float v = inInterleaved[i] * 0.5f;
+                if (v > 1.0f) v = 1.0f;
+                else if (v < -1.0f) v = -1.0f;
+                m_sonicInScratch[i] = v;
+            }
+            if (!sonicWriteFloatToStream(m_sonic, m_sonicInScratch.data(), numFrames))
                 return 0;
             int totalGot = 0;
             for (;;) {
@@ -123,7 +135,8 @@ public:
                 size_t oldSz = outInterleaved.size();
                 size_t addSz = (size_t)got * (size_t)m_channels;
                 outInterleaved.resize(oldSz + addSz);
-                memcpy(outInterleaved.data() + oldSz, m_pullScratch.data(), addSz * sizeof(float));
+                float* dst = outInterleaved.data() + oldSz;
+                for (size_t i = 0; i < addSz; ++i) dst[i] = m_pullScratch[i] * 2.0f;
                 totalGot += got;
             }
             m_backlogInFrames += (double)numFrames - (double)totalGot * m_speed;
@@ -162,7 +175,58 @@ public:
                 for (int c = 0; c < m_channels; ++c)
                     f[c] = m_outPlanar[(size_t)c][(size_t)i];
             }
-            m_backlogInFrames = (double)(m_signalsmith.inputLatency() + m_signalsmith.outputLatency());
+            m_backlogInFrames = (double)m_signalsmith.inputLatency() + (double)m_signalsmith.outputLatency() * m_speed;
+            return outFrames;
+        }
+
+        return 0;
+    }
+
+    // Flush buffered tail audio (used on turbo OFF so dialogue crossfades cleanly
+    // instead of hard-cutting). Appends up to `maxFrames` interleaved float frames.
+    int Flush(std::vector<float>& outInterleaved, int maxFrames) {
+        if (maxFrames <= 0) return 0;
+
+        if (m_mode == AudioDspMode::Sonic) {
+            if (!m_sonic) return 0;
+            sonicFlushStream(m_sonic);
+            int totalGot = 0;
+            while (totalGot < maxFrames) {
+                int avail = sonicSamplesAvailable(m_sonic);
+                if (avail <= 0) break;
+                int want = std::min(avail, std::min(4096, maxFrames - totalGot));
+                int got = sonicReadFloatFromStream(m_sonic, m_pullScratch.data(), want);
+                if (got <= 0) break;
+                size_t oldSz = outInterleaved.size();
+                size_t addSz = (size_t)got * (size_t)m_channels;
+                outInterleaved.resize(oldSz + addSz);
+                float* dst = outInterleaved.data() + oldSz;
+                for (size_t i = 0; i < addSz; ++i) dst[i] = m_pullScratch[i] * 2.0f;
+                totalGot += got;
+            }
+            m_backlogInFrames = 0.0;
+            return totalGot;
+        }
+
+        if (m_mode == AudioDspMode::Signalsmith) {
+            int lat = m_signalsmith.outputLatency();
+            int outFrames = std::min(maxFrames, lat > 0 ? lat : maxFrames);
+            if (outFrames <= 0) return 0;
+            for (int c = 0; c < m_channels; ++c) {
+                if ((int)m_outPlanar[(size_t)c].size() < outFrames)
+                    m_outPlanar[(size_t)c].resize((size_t)outFrames);
+                m_outPtrs[(size_t)c] = m_outPlanar[(size_t)c].data();
+            }
+            m_signalsmith.flush(m_outPtrs.data(), outFrames, (float)m_speed);
+            size_t oldSz = outInterleaved.size();
+            outInterleaved.resize(oldSz + (size_t)outFrames * (size_t)m_channels);
+            float* dst = outInterleaved.data() + oldSz;
+            for (int i = 0; i < outFrames; ++i) {
+                float* f = dst + (size_t)i * (size_t)m_channels;
+                for (int c = 0; c < m_channels; ++c)
+                    f[c] = m_outPlanar[(size_t)c][(size_t)i];
+            }
+            m_backlogInFrames = 0.0;
             return outFrames;
         }
 
@@ -184,6 +248,7 @@ private:
     double m_backlogInFrames = 0.0;
 
     sonicStream m_sonic = nullptr;
+    std::vector<float> m_sonicInScratch;
     std::vector<float> m_pullScratch;
 
     signalsmith::stretch::SignalsmithStretch<float> m_signalsmith;

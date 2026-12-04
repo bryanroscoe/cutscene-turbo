@@ -18,10 +18,11 @@
 // 3. GetCurrentPadding stays native so a commit can never exceed real free space.
 // 4. For fixed-period EVENTCALLBACK streams (like CRI Atom / FAudio) where the host
 //    timer fires once per 10 ms period, committing fewer frames (W / speed) leaves
-//    padding below target; *only while ACTIVE*, a padding-driven extra wake signals
-//    the duplicated event handle (capped per period) until padding reaches target.
+//    padding below target; *only while ACTIVE/PRIMING*, a padding-driven extra wake
+//    signals the duplicated event handle (capped per QPC-timed period) until padding
+//    reaches target.
 // 5. Monotonic IAudioClock position mapping in exact GetFrequency units (bytes in
-//    shared mode), protected by a lock-free seqlock.
+//    shared mode), protected by a lock-free seqlock with proper acquire/release fences.
 
 enum class SampleFormat { Unsupported = 0, Float32 = 1, Int16 = 2, Int32 = 3 };
 
@@ -43,14 +44,16 @@ struct WasapiStreamController {
     bool hasEvent = false;
     AudioDspMode dspMode = AudioDspMode::Sonic;
 
-    // Runtime state (accessed on the stream's audio thread)
+    // Runtime state (accessed under streamLock on the stream's audio thread)
     State state = State::Bypass;
     AudioStretcher stretcher;
     std::vector<float> inScratch;
     std::vector<float> outFifo;
     size_t outFifoReadFrame = 0;
     size_t outFifoTotalFrames = 0;
-    std::vector<float> exitTail; // ≤10ms crossfade tail when returning to 1.0x
+    std::vector<float> enterTail; // <=5ms raw tail for smooth crossfade on toggle-on
+    uint32_t enterTailFrames = 0;
+    std::vector<float> exitTail;  // <=10ms flushed stretched tail for smooth crossfade on toggle-off
     uint32_t exitFadeTotal = 0;
     uint32_t exitFadePos = 0;
 
@@ -61,7 +64,7 @@ struct WasapiStreamController {
     double commitAcc = 0.0;
     double lastSpeed = 1.0;
 
-    uint64_t lastPeriodWindowMs = 0;
+    uint64_t lastPeriodWindowUs = 0;
     uint32_t wakesThisPeriod = 0;
     uint32_t primingCommits = 0;
     uint32_t consecutiveZeroCommits = 0;
@@ -81,8 +84,9 @@ struct WasapiStreamController {
     AudioClockPoint clockRing[kClockRingSize] = {};
     uint32_t clockCount = 0;
     uint32_t clockHead = 0;
-    bool everStretched = false;
+    std::atomic<bool> everStretched{false};
     mutable std::atomic<uint64_t> lastReportedPosUnits{0};
+    mutable std::atomic<uint64_t> lastReportedQpcHns{0};
     uint64_t devCumFrames = 0;
     uint64_t appCumFrames = 0;
 
@@ -102,6 +106,7 @@ struct WasapiStreamController {
             return false;
         inScratch.reserve((size_t)4096 * (size_t)channels);
         outFifo.reserve((size_t)8192 * (size_t)channels);
+        enterTail.reserve((size_t)periodFrames * (size_t)channels);
         exitTail.reserve((size_t)periodFrames * (size_t)channels);
         return stretcher.Init(dspMode, (int)sampleRate, (int)channels);
     }
@@ -109,6 +114,7 @@ struct WasapiStreamController {
     void ResetAll() {
         state = State::Bypass;
         ClearFifo();
+        enterTailFrames = 0;
         exitFadeTotal = 0;
         exitFadePos = 0;
         lastGetBufFrames = 0;
@@ -117,7 +123,7 @@ struct WasapiStreamController {
         targetPadding = ComputeDefaultTarget(periodFrames);
         commitAcc = 0.0;
         lastSpeed = 1.0;
-        lastPeriodWindowMs = 0;
+        lastPeriodWindowUs = 0;
         wakesThisPeriod = 0;
         primingCommits = 0;
         consecutiveZeroCommits = 0;
@@ -125,8 +131,9 @@ struct WasapiStreamController {
         autoBypassed = false;
         devCumFrames = 0;
         appCumFrames = 0;
-        everStretched = false;
+        everStretched.store(false, std::memory_order_release);
         lastReportedPosUnits.store(0, std::memory_order_relaxed);
+        lastReportedQpcHns.store(0, std::memory_order_relaxed);
         WriteClockReset();
         if (dspMode != AudioDspMode::Off) stretcher.Reset();
     }
@@ -134,8 +141,11 @@ struct WasapiStreamController {
     void OnStop() {
         state = State::Bypass;
         ClearFifo();
+        enterTailFrames = 0;
         exitFadeTotal = 0;
         exitFadePos = 0;
+        lastGetBufFrames = 0;
+        lastGetBufPtr = nullptr;
         commitAcc = 0.0;
         wakesThisPeriod = 0;
         consecutiveZeroCommits = 0;
@@ -146,9 +156,10 @@ struct WasapiStreamController {
         OnStop();
         devCumFrames = 0;
         appCumFrames = 0;
-        everStretched = false;
+        everStretched.store(false, std::memory_order_release);
         autoBypassed = false;
         lastReportedPosUnits.store(0, std::memory_order_relaxed);
+        lastReportedQpcHns.store(0, std::memory_order_relaxed);
         WriteClockReset();
     }
 
@@ -158,13 +169,14 @@ struct WasapiStreamController {
     }
 
     // Core ReleaseBuffer handler.
+    // `nowUs` is monotonic real wall-clock time in microseconds (e.g. from real QPC).
     // Callbacks:
     //   origRelease(uint32_t commitFrames, uint32_t flags) -> int32_t (HRESULT)
     //   origGetPadding(uint32_t* outPad) -> int32_t (HRESULT)
     //   signalEvent() -> void
     template <typename FnRelease, typename FnPadding, typename FnSignal>
     int32_t OnReleaseBuffer(uint32_t writtenFrames, uint32_t flags,
-                            double targetSpeed, uint64_t nowMs,
+                            double targetSpeed, uint64_t nowUs,
                             FnRelease&& origRelease,
                             FnPadding&& origGetPadding,
                             FnSignal&& signalEvent) {
@@ -190,16 +202,26 @@ struct WasapiStreamController {
                 devFramesCommitted.fetch_add(writtenFrames, std::memory_order_relaxed);
                 devCumFrames += writtenFrames;
                 appCumFrames += writtenFrames;
-                if (everStretched) PublishClockPoint(devCumFrames, appCumFrames);
+                if (everStretched.load(std::memory_order_relaxed)) {
+                    PublishClockPoint(devCumFrames, appCumFrames);
+                }
             }
             return hr;
         }
 
         // Transition ACTIVE/PRIMING -> BYPASS (user turned turbo OFF).
         if (!wantStretch && state != State::Bypass) {
+            // M2 fix: flush buffered dialogue out of the stretcher into outFifo
+            // before capturing the crossfade tail so speech doesn't hard-cut.
+            uint32_t maxFade = periodFrames < 480 ? periodFrames : 480;
+            if (FifoAvailableFrames() < maxFade) {
+                int flushed = stretcher.Flush(outFifo, (int)maxFade);
+                if (flushed > 0) outFifoTotalFrames += (size_t)flushed;
+            }
             PrepareExitTail();
             state = State::Bypass;
             ClearFifo();
+            enterTailFrames = 0;
             commitAcc = 0.0;
             wakesThisPeriod = 0;
             consecutiveZeroCommits = 0;
@@ -219,7 +241,9 @@ struct WasapiStreamController {
                 devFramesCommitted.fetch_add(writtenFrames, std::memory_order_relaxed);
                 devCumFrames += writtenFrames;
                 appCumFrames += writtenFrames;
-                if (everStretched) PublishClockPoint(devCumFrames, appCumFrames);
+                if (everStretched.load(std::memory_order_relaxed)) {
+                    PublishClockPoint(devCumFrames, appCumFrames);
+                }
             }
             return hr;
         }
@@ -228,6 +252,7 @@ struct WasapiStreamController {
         if (state == State::Bypass) {
             stretcher.Reset();
             ClearFifo();
+            enterTailFrames = 0;
             exitFadeTotal = 0;
             exitFadePos = 0;
             commitAcc = 0.0;
@@ -242,7 +267,7 @@ struct WasapiStreamController {
             }
             targetPadding = ComputeTarget(maxCommit > 0 ? maxCommit : periodFrames);
             state = State::Priming;
-            everStretched = true;
+            everStretched.store(true, std::memory_order_release);
         }
 
         if (writtenFrames == 0 || !buf) {
@@ -263,6 +288,7 @@ struct WasapiStreamController {
         } else {
             ConvertToFloat(buf, writtenFrames, inScratch.data());
         }
+        bool inHasEnergy = !inSilent && HasEnergy(inScratch.data(), writtenFrames);
 
         // Run pitch-preserving time-stretch inline and append to output FIFO.
         int produced = stretcher.Process(inScratch.data(), (int)writtenFrames, outFifo);
@@ -270,11 +296,59 @@ struct WasapiStreamController {
         appFramesWritten.fetch_add(writtenFrames, std::memory_order_relaxed);
         appCumFrames += writtenFrames;
 
+        // M2 fix (Signalsmith cold-STFT lead-in & low-pad/non-event priming):
+        // Avoid emitting silence gaps on toggle-on.
+        uint32_t availOut = (uint32_t)FifoAvailableFrames();
+        bool primingColdSilence = false;
+        if (state == State::Priming && inHasEnergy && availOut > 0) {
+            const float* headSrc = outFifo.data() + outFifoReadFrame * (size_t)channels;
+            if (!HasEnergy(headSrc, availOut)) {
+                // Stretcher is still flushing its initial zero-filled STFT latency window.
+                ConsumeFifo(availOut);
+                availOut = 0;
+                primingColdSilence = true;
+            }
+        }
+
+        bool primingRawBypass = false;
+        if (state == State::Priming && availOut == 0) {
+            if (primingColdSilence || !hasEvent) {
+                // Pass through the untouched raw game buffer while priming so there is
+                // zero silence gap (Signalsmith STFT warm-up or non-event polling stream).
+                primingRawBypass = true;
+            } else {
+                // On an event-driven stream (Sonic), check padding: if padding is already
+                // low (< periodFrames), commit raw audio to prevent an underrun; otherwise
+                // commit 0 and fire an immediate extra wake below so priming completes in <1ms.
+                uint32_t curPad = 0;
+                if (origGetPadding(&curPad) >= 0 && curPad < periodFrames) {
+                    primingRawBypass = true;
+                }
+            }
+        }
+
+        if (primingRawBypass) {
+            SaveEnterTail(inScratch.data(), writtenFrames);
+            commitAcc = 0.0;
+            consecutiveZeroCommits = 0;
+            int32_t hr = origRelease(writtenFrames, flags);
+            if (hr < 0) {
+                deviceErrorEvents.fetch_add(1, std::memory_order_relaxed);
+                state = State::Bypass;
+                ClearFifo();
+                enterTailFrames = 0;
+                stretcher.Reset();
+                return hr;
+            }
+            devFramesCommitted.fetch_add(writtenFrames, std::memory_order_relaxed);
+            devCumFrames += writtenFrames;
+            PublishClockPoint(devCumFrames, appCumFrames);
+            return hr;
+        }
+
         // Compute frames to commit: accumulate W / speed, allow catching up up to maxCommit.
         commitAcc += (double)writtenFrames / targetSpeed;
-        uint32_t availOut = (uint32_t)FifoAvailableFrames();
         uint32_t desired = (uint32_t)floor(commitAcc);
-        // While catching up after priming, allow committing extra available FIFO frames up to maxCommit.
         if (availOut > desired && availOut > periodFrames / 2 && state == State::Priming) {
             desired = availOut;
         }
@@ -296,7 +370,10 @@ struct WasapiStreamController {
         // Write `commit` frames back into the real WASAPI buffer in-place.
         uint32_t outFlags = flags;
         if (commit > 0) {
-            const float* src = outFifo.data() + outFifoReadFrame * (size_t)channels;
+            float* src = outFifo.data() + outFifoReadFrame * (size_t)channels;
+            if (enterTailFrames > 0) {
+                ApplyEnterCrossfade(src, commit);
+            }
             bool nonSilent = HasEnergy(src, commit);
             ConvertFromFloat(src, commit, buf);
             ConsumeFifo(commit);
@@ -309,6 +386,7 @@ struct WasapiStreamController {
             deviceErrorEvents.fetch_add(1, std::memory_order_relaxed);
             state = State::Bypass;
             ClearFifo();
+            enterTailFrames = 0;
             stretcher.Reset();
             return hr;
         }
@@ -327,19 +405,21 @@ struct WasapiStreamController {
             autoBypassEvents.fetch_add(1, std::memory_order_relaxed);
             state = State::Bypass;
             ClearFifo();
+            enterTailFrames = 0;
             stretcher.Reset();
             return hr;
         }
 
         // Padding-driven extra-wake controller (ONLY while ACTIVE/PRIMING & event-driven).
+        // M7 fix: use real QPC microsecond window and ceil(speed)+2 cap so 4x stays fed.
         if (hasEvent) {
-            uint64_t periodMs = (uint64_t)((periodFrames * 1000ULL) / (sampleRate > 0 ? sampleRate : 48000));
-            if (periodMs < 4) periodMs = 4;
-            if (lastPeriodWindowMs == 0 || (nowMs - lastPeriodWindowMs) >= (periodMs * 3) / 4) {
-                lastPeriodWindowMs = nowMs;
+            uint64_t periodUs = (uint64_t)(((uint64_t)periodFrames * 1000000ULL) / (sampleRate > 0 ? sampleRate : 48000));
+            if (periodUs < 4000) periodUs = 4000;
+            if (lastPeriodWindowUs == 0 || (nowUs >= lastPeriodWindowUs && (nowUs - lastPeriodWindowUs) >= (periodUs * 3) / 4)) {
+                lastPeriodWindowUs = nowUs;
                 wakesThisPeriod = 0;
             }
-            uint32_t baseCap = (uint32_t)ceil(targetSpeed) + 1U;
+            uint32_t baseCap = (uint32_t)ceil(targetSpeed) + 2U;
             uint32_t cap = (state == State::Priming) ? (baseCap * 3U) : baseCap;
             if (wakesThisPeriod < cap) {
                 uint32_t pad = 0;
@@ -349,10 +429,16 @@ struct WasapiStreamController {
                     deviceErrorEvents.fetch_add(1, std::memory_order_relaxed);
                     state = State::Bypass;
                     ClearFifo();
+                    enterTailFrames = 0;
                     stretcher.Reset();
                     return hr;
                 }
-                if (pad < targetPadding) {
+                // During Priming with commit==0, wake as long as one more period fits
+                // in the buffer so Sonic finishes priming in <1ms instead of waiting a full host tick.
+                uint32_t wakeThreshold = (state == State::Priming && commit == 0 && bufferFrames > periodFrames)
+                    ? std::max(targetPadding, bufferFrames - periodFrames)
+                    : targetPadding;
+                if (pad < wakeThreshold || (state == State::Priming && commit == 0 && pad <= targetPadding && pad + periodFrames <= bufferFrames)) {
                     signalEvent();
                     ++wakesThisPeriod;
                     extraWakesSent.fetch_add(1, std::memory_order_relaxed);
@@ -363,10 +449,20 @@ struct WasapiStreamController {
         return hr;
     }
 
+    // Enforce strict monotonicity on translated IAudioClock QPC timestamps (100ns units).
+    uint64_t TranslateClockQpc(uint64_t virtualQpcHns) const {
+        uint64_t prev = lastReportedQpcHns.load(std::memory_order_relaxed);
+        while (virtualQpcHns > prev &&
+               !lastReportedQpcHns.compare_exchange_weak(prev, virtualQpcHns, std::memory_order_relaxed)) {
+        }
+        return virtualQpcHns > prev ? virtualQpcHns : prev;
+    }
+
     // Translate real IAudioClock position (in `frequency` units, e.g. bytes/sec in shared mode)
     // into monotonic virtual game-audio position in the same units.
     uint64_t TranslateClockPosition(uint64_t rawPosUnits, uint64_t frequency) const {
-        if (!everStretched || frequency == 0 || sampleRate == 0) return rawPosUnits;
+        if (!everStretched.load(std::memory_order_acquire) || frequency == 0 || sampleRate == 0)
+            return rawPosUnits;
 
         // Convert raw position from `frequency` units to device frames.
         // Shared mode: frequency == sampleRate * blockAlign (bytes/sec).
@@ -374,19 +470,29 @@ struct WasapiStreamController {
         if (unitsPerFrame <= 0.0) return rawPosUnits;
         double devFrames = (double)rawPosUnits / unitsPerFrame;
 
+        // M1 fix: proper seqlock reader with acquire fence before s2 load, and safe
+        // fallback if all retries collide so torn data is never consumed.
         AudioClockPoint pts[kClockRingSize];
         uint32_t count = 0;
         uint32_t head = 0;
+        bool snapshotOk = false;
         for (int tries = 0; tries < 8; ++tries) {
             uint32_t s1 = clockSeq.load(std::memory_order_acquire);
             if (s1 & 1U) continue;
             count = clockCount;
             head = clockHead;
             memcpy(pts, clockRing, sizeof(pts));
-            uint32_t s2 = clockSeq.load(std::memory_order_acquire);
-            if (s1 == s2) break;
+            std::atomic_thread_fence(std::memory_order_acquire);
+            uint32_t s2 = clockSeq.load(std::memory_order_relaxed);
+            if (s1 == s2) {
+                snapshotOk = true;
+                break;
+            }
         }
-        if (count == 0) return rawPosUnits;
+        if (!snapshotOk || count == 0) {
+            uint64_t prev = lastReportedPosUnits.load(std::memory_order_relaxed);
+            return rawPosUnits > prev ? rawPosUnits : prev;
+        }
 
         // Collect chronological points (oldest -> newest).
         uint32_t oldest = (head + kClockRingSize - count) % kClockRingSize;
@@ -466,6 +572,31 @@ private:
         }
     }
 
+    void SaveEnterTail(const float* raw, uint32_t frames) {
+        uint32_t maxTail = std::min(periodFrames / 2, (uint32_t)240);
+        if (maxTail == 0) maxTail = 64;
+        uint32_t take = frames < maxTail ? frames : maxTail;
+        if (take == 0) return;
+        enterTail.resize((size_t)take * (size_t)channels);
+        const float* start = raw + (size_t)(frames - take) * (size_t)channels;
+        memcpy(enterTail.data(), start, (size_t)take * (size_t)channels * sizeof(float));
+        enterTailFrames = take;
+    }
+
+    void ApplyEnterCrossfade(float* stretched, uint32_t frames) {
+        uint32_t count = frames < enterTailFrames ? frames : enterTailFrames;
+        for (uint32_t i = 0; i < count; ++i) {
+            float t = (float)(i + 1) / (float)(count + 1);
+            float wNew = t;
+            float wOld = 1.0f - t;
+            float* dst = stretched + (size_t)i * (size_t)channels;
+            const float* old = enterTail.data() + (size_t)i * (size_t)channels;
+            for (uint32_t c = 0; c < channels; ++c)
+                dst[c] = old[c] * wOld + dst[c] * wNew;
+        }
+        enterTailFrames = 0;
+    }
+
     void PrepareExitTail() {
         size_t avail = FifoAvailableFrames();
         uint32_t maxFade = periodFrames < 480 ? periodFrames : 480;
@@ -500,9 +631,12 @@ private:
         exitFadePos += count;
     }
 
+    // M1 fix: release fence after odd store prevents payload writes from hoisting
+    // before the odd sequence number is visible.
     void WriteClockReset() {
         uint32_t s = clockSeq.load(std::memory_order_relaxed);
-        clockSeq.store(s + 1, std::memory_order_release);
+        clockSeq.store(s + 1, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
         clockCount = 0;
         clockHead = 0;
         clockSeq.store(s + 2, std::memory_order_release);
@@ -510,17 +644,22 @@ private:
 
     void PublishClockPoint(uint64_t devF, uint64_t appF) {
         uint32_t s = clockSeq.load(std::memory_order_relaxed);
-        clockSeq.store(s + 1, std::memory_order_release);
+        clockSeq.store(s + 1, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
         clockRing[clockHead] = AudioClockPoint{devF, appF};
         clockHead = (clockHead + 1) % kClockRingSize;
         if (clockCount < kClockRingSize) ++clockCount;
         clockSeq.store(s + 2, std::memory_order_release);
     }
 
+    // Check every channel (every 4th frame) so Center channel (ch 2) on 6/8/12ch
+    // surround mixes is never skipped!
     bool HasEnergy(const float* src, uint32_t frames) const {
-        size_t n = (size_t)frames * (size_t)channels;
-        for (size_t i = 0; i < n; i += 4) {
-            if (fabsf(src[i]) > 1e-6f) return true;
+        for (uint32_t f = 0; f < frames; f += 4) {
+            const float* row = src + (size_t)f * (size_t)channels;
+            for (uint32_t c = 0; c < channels; ++c) {
+                if (fabsf(row[c]) > 1e-6f) return true;
+            }
         }
         return false;
     }

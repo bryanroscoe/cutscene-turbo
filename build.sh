@@ -2,12 +2,23 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 ZIG="${ZIG:-zig}"
-BUILD_TAG="${CUTSCENE_TURBO_BUILD:-0.1.0-20261203}"
+BUILD_TAG="${CUTSCENE_TURBO_BUILD:-0.2.0-20261203}"
 
 echo "Using zig $("$ZIG" version)"
 
-BUILD_DIR="${BUILD_DIR:-$(mktemp -d)}"
-trap 'rm -rf "$BUILD_DIR"' EXIT
+OWNED_BUILD_DIR=0
+if [[ -z "${BUILD_DIR:-}" ]]; then
+  BUILD_DIR="$(mktemp -d)"
+  OWNED_BUILD_DIR=1
+else
+  mkdir -p "$BUILD_DIR"
+fi
+cleanup() {
+  if [[ "$OWNED_BUILD_DIR" -eq 1 && -n "${BUILD_DIR:-}" ]]; then
+    rm -rf "$BUILD_DIR"
+  fi
+}
+trap cleanup EXIT
 
 # Compile C dependencies (MinHook + Sonic)
 for src in \

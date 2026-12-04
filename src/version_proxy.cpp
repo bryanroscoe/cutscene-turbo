@@ -2,6 +2,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
+#include <wctype.h>
 #include <math.h>
 #include <atomic>
 
@@ -11,7 +13,7 @@
 #include "hud.h"
 
 #ifndef CUTSCENE_TURBO_BUILD
-#define CUTSCENE_TURBO_BUILD "0.1.0-20261203"
+#define CUTSCENE_TURBO_BUILD "0.2.0-20261203"
 #endif
 
 static HINSTANCE g_hModule = NULL;
@@ -19,6 +21,8 @@ static std::atomic<HMODULE> g_realVersion{NULL};
 static std::atomic<bool> g_running{true};
 static HANDLE g_hControlThread = NULL;
 static HANDLE g_hHudThread = NULL;
+static HANDLE g_hStatusThread = NULL;
+static HANDLE g_statusEvent = NULL;
 
 // ============================================================================
 // version.dll Proxy (thread-safe, self-load-guarded)
@@ -121,8 +125,35 @@ BOOL WINAPI Proxy_VerQueryValueW(LPCVOID b, LPCWSTR s, LPVOID* p, PUINT l) {
 } // extern "C"
 
 // ============================================================================
-// Anti-Cheat Guard (single-player tool only)
+// Safety Guards: Helper / Crash-Reporter Process & Anti-Cheat Exclusion
 // ============================================================================
+
+// M8 fix: stay completely inert inside sibling helper/crash-reporter/prereq
+// processes that inherit WINEDLLOVERRIDES=version=n,b in the same directory.
+static bool IsHelperProcess(void) {
+    wchar_t exePath[MAX_PATH] = {};
+    DWORD len = GetModuleFileNameW(NULL, exePath, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) return false;
+    const wchar_t* slash = wcsrchr(exePath, L'\\');
+    const wchar_t* base = slash ? (slash + 1) : exePath;
+
+    wchar_t lower[MAX_PATH] = {};
+    size_t i = 0;
+    for (; base[i] && i + 1 < MAX_PATH; ++i) lower[i] = (wchar_t)towlower(base[i]);
+    lower[i] = L'\0';
+
+    static const wchar_t* kHelpers[] = {
+        L"crashreportclient", L"ue4prereqsetup", L"ueprereqsetup",
+        L"unitycrashhandler", L"steamerrorreporter", L"unrealcefsubprocess",
+        L"vcredist", L"vc_redist", L"dxsetup", L"crashpad_handler",
+        L"zf_game_browser", L"epicwebhelper", L"cefprocess", L"werfault"
+    };
+    for (const wchar_t* prefix : kHelpers) {
+        if (wcsncmp(lower, prefix, wcslen(prefix)) == 0) return true;
+    }
+    return false;
+}
+
 static bool IsAntiCheatPresent(void) {
     static const wchar_t* kMods[] = {
         L"EasyAntiCheat.dll", L"EasyAntiCheat_x64.dll", L"EasyAntiCheat_EOS_Setup.dll",
@@ -138,7 +169,7 @@ static bool IsAntiCheatPresent(void) {
 // Config & Shared State
 // ============================================================================
 static const double g_presets[TurboHud::kNumPresets] = { 1.5, 2.0, 2.5, 3.0, 3.5, 4.0 };
-static int g_presetIdx = 0; // Default 1.5x (podcast-grade cutscene speed)
+static int g_presetIdx = 0;         // Default 1.5x (podcast-grade cutscene speed)
 static int g_cutscenePresetIdx = 0; // F4 / L5 direct jump -> 1.5x
 static bool g_turboEnabled = false;
 static unsigned long g_toggleCount = 0;
@@ -147,6 +178,7 @@ static unsigned g_fasterKey = VK_F2;
 static unsigned g_slowerKey = VK_F3;
 static unsigned g_presetKey = VK_F4;
 static bool g_showHud = true;
+static bool g_scaleTickCount32 = false;
 static AudioDspMode g_audioMode = AudioDspMode::Sonic;
 
 static CRITICAL_SECTION g_stateLock;
@@ -223,6 +255,7 @@ static void LoadConfig(void) {
     if (k > 0 && k < 256) g_presetKey = k;
 
     g_showHud = (GetPrivateProfileIntW(L"CutsceneTurbo", L"ShowHud", 1, iniPath) != 0);
+    g_scaleTickCount32 = (GetPrivateProfileIntW(L"CutsceneTurbo", L"ScaleTickCount32", 0, iniPath) != 0);
 
     GetPrivateProfileStringW(L"CutsceneTurbo", L"AudioStretchMode", L"sonic", buf, 128, iniPath);
     if (_wcsicmp(buf, L"off") == 0 || _wcsicmp(buf, L"none") == 0) g_audioMode = AudioDspMode::Off;
@@ -328,13 +361,12 @@ static LRESULT CALLBACK LowLevelKeyboardProc(int code, WPARAM msg, LPARAM lParam
     return CallNextHookEx(g_kbHook, code, msg, lParam);
 }
 
-static DWORD WINAPI HudAndStatusThread(LPVOID) {
-    if (g_showHud) TurboHud::Init(g_hModule, g_presets);
+// M4 fix: Dedicated HUD thread with ZERO disk I/O so file writes can never stall
+// an owned window's message queue, and automatic recreation if a splash window closes.
+static DWORD WINAPI HudThread(LPVOID) {
+    TurboHud::Init(g_hModule, g_presets);
 
     unsigned lastHudRev = ~0U;
-    unsigned lastStateRev = ~0U;
-    unsigned lastEventRev = ~0U;
-    ULONGLONG lastWriteMs = 0;
     ULONGLONG lastEnumMs = 0;
     HWND cachedGame = NULL;
     RECT lastRect = {};
@@ -347,56 +379,81 @@ static DWORD WINAPI HudAndStatusThread(LPVOID) {
         }
 
         ULONGLONG nowMs = ClockHook::RealTick64();
-        if (g_showHud) {
-            if (!cachedGame || !IsWindow(cachedGame) || (!IsWindowVisible(cachedGame) && (nowMs - lastEnumMs) >= 1000)) {
-                if (!cachedGame || (nowMs - lastEnumMs) >= 250) {
-                    cachedGame = FindGameWindow();
-                    lastEnumMs = nowMs;
-                }
+        if (!cachedGame || !IsWindow(cachedGame) || (!IsWindowVisible(cachedGame) && (nowMs - lastEnumMs) >= 1000)) {
+            if (!cachedGame || !IsWindow(cachedGame) || (nowMs - lastEnumMs) >= 250) {
+                cachedGame = FindGameWindow();
+                lastEnumMs = nowMs;
             }
         }
 
         EnterCriticalSection(&g_stateLock);
         HudSnapshot hud = g_hudSnap;
-        StatusSnapshot st = g_statusSnap;
         LeaveCriticalSection(&g_stateLock);
 
-        if (g_showHud && cachedGame && IsWindow(cachedGame)) {
+        if (cachedGame && IsWindow(cachedGame)) {
             RECT rc = {};
             GetWindowRect(cachedGame, &rc);
             bool geomChanged = (memcmp(&rc, &lastRect, sizeof(rc)) != 0);
-            if (!TurboHud::g_shownOnce || hud.rev != lastHudRev || geomChanged) {
+            if (!TurboHud::g_shownOnce || TurboHud::NeedsRecreate(cachedGame) ||
+                hud.rev != lastHudRev || geomChanged) {
                 TurboHud::Render(cachedGame, hud.enabled, hud.presetIdx);
                 lastHudRev = hud.rev;
                 lastRect = rc;
             }
         }
 
+        MsgWaitForMultipleObjectsEx(0, NULL, 16, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    }
+
+    TurboHud::Destroy();
+    return 0;
+}
+
+// Event-driven low-priority status writer: writes ONLY when state or input events
+// change (no 1-second periodic SD-card write churn, never blocks HUD or game threads).
+static DWORD WINAPI StatusThread(LPVOID) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    unsigned lastStateRev = ~0U;
+    unsigned lastEventRev = ~0U;
+    ULONGLONG lastWriteMs = 0;
+
+    while (g_running.load(std::memory_order_acquire)) {
+        if (g_statusEvent) {
+            WaitForSingleObject(g_statusEvent, 500);
+        } else {
+            Sleep(250);
+        }
+        if (!g_running.load(std::memory_order_acquire)) break;
+
+        EnterCriticalSection(&g_stateLock);
+        StatusSnapshot st = g_statusSnap;
+        LeaveCriticalSection(&g_stateLock);
+
+        ULONGLONG nowMs = ClockHook::RealTick64();
         bool stateDirty = (st.stateRev != lastStateRev);
         bool eventDirty = (st.eventRev != lastEventRev) && ((nowMs - lastWriteMs) >= 200);
-        bool periodicDirty = (nowMs - lastWriteMs) >= 1000;
-        if (stateDirty || eventDirty || periodicDirty) {
+        if (stateDirty || eventDirty) {
             WriteStatusAtomic(st);
             lastStateRev = st.stateRev;
             lastEventRev = st.eventRev;
             lastWriteMs = nowMs;
         }
-
-        MsgWaitForMultipleObjectsEx(0, NULL, 16, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
     }
-
-    if (g_showHud) TurboHud::Destroy();
     return 0;
 }
 
 static DWORD WINAPI ControlThread(LPVOID) {
-    // Load config and verify no anti-cheat is present (outside DllMain loader lock!).
-    LoadConfig();
-    if (IsAntiCheatPresent()) return 0;
+    // M8 + anti-cheat guard: stay completely inert in helper/crash-reporter or anti-cheat processes.
+    if (IsHelperProcess() || IsAntiCheatPresent()) return 0;
 
-    // Install game-scoped clock hooks & zero-pump-thread WASAPI COM vtable hooks.
-    ClockHook::Install();
+    // Load config (outside DllMain loader lock).
+    LoadConfig();
+
+    // H4 fix: install clock hooks and CoCreateInstance hook immediately before
+    // WASAPI probe so the game cannot race past WASAPI vtable patching.
+    ClockHook::Install(g_hModule, g_scaleTickCount32);
     if (g_audioMode != AudioDspMode::Off) {
+        WasapiHook::InstallCoCreateHook(g_audioMode);
         WasapiHook::Install(g_audioMode);
     }
 
@@ -409,7 +466,11 @@ static DWORD WINAPI ControlThread(LPVOID) {
     g_kbHook = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyboardProc, g_hModule, 0);
     g_kbHookActive.store(g_kbHook != NULL, std::memory_order_release);
 
-    g_hHudThread = CreateThread(NULL, 0, HudAndStatusThread, NULL, 0, NULL);
+    g_statusEvent = CreateEventW(NULL, FALSE, TRUE, NULL);
+    if (g_showHud) {
+        g_hHudThread = CreateThread(NULL, 0, HudThread, NULL, 0, NULL);
+    }
+    g_hStatusThread = CreateThread(NULL, 0, StatusThread, NULL, 0, NULL);
 
     double reportedSpeed = -1.0;
     bool reportedEnabled = false;
@@ -425,6 +486,7 @@ static DWORD WINAPI ControlThread(LPVOID) {
     g_statusSnap.qpcHook = ClockHook::g_qpcHooked.load(std::memory_order_relaxed);
     ++g_statusSnap.stateRev;
     LeaveCriticalSection(&g_stateLock);
+    if (g_statusEvent) SetEvent(g_statusEvent);
 
     while (g_running.load(std::memory_order_acquire)) {
         MSG m;
@@ -457,6 +519,7 @@ static DWORD WINAPI ControlThread(LPVOID) {
             ClockHook::SetSpeed(g_turboEnabled ? g_presets[g_presetIdx] : 1.0);
         }
 
+        bool signalStatus = false;
         EnterCriticalSection(&g_stateLock);
         if (changed) {
             g_hudSnap.enabled = g_turboEnabled;
@@ -482,13 +545,17 @@ static DWORD WINAPI ControlThread(LPVOID) {
             reportedEnabled = g_turboEnabled;
             reportedToggles = g_toggleCount;
             reportedEvents = ev;
+            signalStatus = true;
         }
         LeaveCriticalSection(&g_stateLock);
+
+        if (signalStatus && g_statusEvent) SetEvent(g_statusEvent);
 
         MsgWaitForMultipleObjectsEx(0, NULL, 8, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
     }
 
     if (g_kbHook) { UnhookWindowsHookEx(g_kbHook); g_kbHook = NULL; g_kbHookActive = false; }
+    if (g_statusEvent) SetEvent(g_statusEvent);
     return 0;
 }
 
@@ -507,6 +574,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpReserved) {
         g_hControlThread = CreateThread(NULL, 0, ControlThread, NULL, 0, NULL);
     } else if (fdwReason == DLL_PROCESS_DETACH && !lpReserved) {
         g_running.store(false, std::memory_order_release);
+        if (g_statusEvent) SetEvent(g_statusEvent);
     }
     return TRUE;
 }

@@ -2,33 +2,73 @@
 # Thin Steam Deck / Linux Proton launch wrapper for cutscene-turbo.
 # Usage in Steam Launch Options (works with stock Proton, Experimental, GE-Proton):
 #   /home/deck/.local/share/cutscene-turbo/bin/speedmod-run %command%
-set -euo pipefail
+#
+# Safety guarantees (C1/H1):
+#   - Never aborts before `exec "$@"` even on read-only libraries or exFAT SD cards.
+#   - Never overwrites a foreign `version.dll` (Special K, OptiScaler, ASI loader, etc.)
+#     or a user-edited regular `cutscene_turbo.ini`.
+set -u
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd || true)"
 DLL="$ROOT/version.dll"
 DEFAULT_INI="$ROOT/cutscene_turbo.ini"
+INJECTED=0
 
-if [[ ! -f "$DLL" ]]; then
-  echo "[cutscene-turbo] version.dll missing at $DLL; launching unmodified" >&2
+file_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" 2>/dev/null | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" 2>/dev/null | awk '{print $1}'
+  fi
+}
+
+is_our_dll() {
+  local dst="$1"
+  local marker="$2"
+  if [[ -L "$dst" ]]; then
+    local target
+    target="$(readlink "$dst" 2>/dev/null || true)"
+    [[ "$target" == "$DLL" ]] && return 0
+    return 1
+  fi
+  if [[ -f "$dst" && -f "$marker" ]]; then
+    local expected actual
+    expected="$(cat "$marker" 2>/dev/null || true)"
+    actual="$(file_sha256 "$dst")"
+    [[ -n "$expected" && "$expected" == "$actual" ]] && return 0
+  fi
+  return 1
+}
+
+is_our_ini_link() {
+  local dst="$1"
+  [[ -L "$dst" ]] || return 1
+  local target
+  target="$(readlink "$dst" 2>/dev/null || true)"
+  [[ "$target" == "$DEFAULT_INI" || "$target" == "${HOME}/.config/cutscene-turbo/"*.ini ]]
+}
+
+if [[ -z "$ROOT" || ! -f "$DLL" ]]; then
+  echo "[cutscene-turbo] version.dll missing at ${DLL:-<unknown>}; launching unmodified" >&2
   exec "$@"
 fi
 
-# Locate the Windows game executable in the Proton command line (last *.exe arg).
+# Locate the Windows game executable in the Proton command line (last *.exe arg, case-insensitive).
 GAME_EXE=""
+shopt -s nocasematch
 for arg in "$@"; do
-  if [[ "$arg" == *.exe || "$arg" == *.EXE ]]; then
-    if [[ -f "$arg" ]]; then
-      GAME_EXE="$arg"
-    fi
+  if [[ "$arg" == *.exe && -f "$arg" ]]; then
+    GAME_EXE="$arg"
   fi
 done
+shopt -u nocasematch
 
 # For Unreal Engine games with a top-level launcher stub (e.g. Game.exe -> Game/Binaries/Win64/*-Win64-Shipping.exe),
 # prefer the Win64 Shipping executable directory if present so version.dll loads into the actual game process.
 TARGET_DIR=""
 if [[ -n "$GAME_EXE" ]]; then
   GAME_ROOT="$(dirname "$GAME_EXE")"
-  SHIPPING="$(find "$GAME_ROOT" -maxdepth 4 -type f -name '*-Win64-Shipping.exe' 2>/dev/null | head -n 1 || true)"
+  SHIPPING="$(find "$GAME_ROOT" -maxdepth 4 -type f -iname '*-Win64-Shipping.exe' 2>/dev/null | head -n 1 || true)"
   if [[ -n "$SHIPPING" ]]; then
     TARGET_DIR="$(dirname "$SHIPPING")"
   else
@@ -37,22 +77,56 @@ if [[ -n "$GAME_EXE" ]]; then
 fi
 
 if [[ -n "$TARGET_DIR" && -d "$TARGET_DIR" ]]; then
-  ln -sfn "$DLL" "$TARGET_DIR/version.dll"
-  # Symlink per-game config from ~/.config/cutscene-turbo/<AppId>.ini, else default INI (if user hasn't placed one).
-  APP_ID="${SteamAppId:-${SteamGameId:-}}"
-  PER_GAME_INI="${HOME}/.config/cutscene-turbo/${APP_ID}.ini"
-  if [[ -n "$APP_ID" && -f "$PER_GAME_INI" ]]; then
-    ln -sfn "$PER_GAME_INI" "$TARGET_DIR/cutscene_turbo.ini"
-  elif [[ -f "$DEFAULT_INI" && ! -e "$TARGET_DIR/cutscene_turbo.ini" ]]; then
-    ln -sfn "$DEFAULT_INI" "$TARGET_DIR/cutscene_turbo.ini"
+  DST_DLL="$TARGET_DIR/version.dll"
+  MARKER="$TARGET_DIR/.cutscene-turbo-owned"
+
+  if [[ ! -e "$DST_DLL" && ! -L "$DST_DLL" ]] || is_our_dll "$DST_DLL" "$MARKER"; then
+    if ln -sfn "$DLL" "$DST_DLL" 2>/dev/null; then
+      rm -f "$MARKER" 2>/dev/null || true
+      INJECTED=1
+    elif cp -f "$DLL" "$DST_DLL" 2>/dev/null; then
+      # Fallback for filesystems without symlink support (e.g. exFAT microSD cards).
+      dll_hash="$(file_sha256 "$DST_DLL")"
+      if [[ -n "$dll_hash" ]]; then
+        printf '%s\n' "$dll_hash" > "$MARKER" 2>/dev/null || true
+      fi
+      INJECTED=1
+    else
+      echo "[cutscene-turbo] Could not link or copy version.dll into $TARGET_DIR; launching unmodified" >&2
+    fi
+  else
+    echo "[cutscene-turbo] Foreign version.dll already exists at $DST_DLL; refusing to overwrite and launching unmodified" >&2
+  fi
+
+  if [[ "$INJECTED" -eq 1 ]]; then
+    DST_INI="$TARGET_DIR/cutscene_turbo.ini"
+    APP_ID="${SteamAppId:-${SteamGameId:-}}"
+    [[ "$APP_ID" == "0" ]] && APP_ID=""
+    PER_GAME_INI="${HOME}/.config/cutscene-turbo/${APP_ID}.ini"
+
+    SRC_INI=""
+    if [[ -n "$APP_ID" && -f "$PER_GAME_INI" ]]; then
+      SRC_INI="$PER_GAME_INI"
+    elif [[ -f "$DEFAULT_INI" ]]; then
+      SRC_INI="$DEFAULT_INI"
+    fi
+
+    # Never overwrite a user's regular cutscene_turbo.ini file.
+    if [[ -n "$SRC_INI" ]]; then
+      if [[ ! -e "$DST_INI" && ! -L "$DST_INI" ]] || is_our_ini_link "$DST_INI"; then
+        ln -sfn "$SRC_INI" "$DST_INI" 2>/dev/null || cp -n "$SRC_INI" "$DST_INI" 2>/dev/null || true
+      fi
+    fi
   fi
 fi
 
-# Preserve any existing WINEDLLOVERRIDES while enabling native-then-builtin version.dll.
-if [[ -n "${WINEDLLOVERRIDES:-}" ]]; then
-  export WINEDLLOVERRIDES="version=n,b;${WINEDLLOVERRIDES}"
-else
-  export WINEDLLOVERRIDES="version=n,b"
+# Only add native-then-builtin override if we actually installed our DLL.
+if [[ "$INJECTED" -eq 1 ]]; then
+  if [[ -n "${WINEDLLOVERRIDES:-}" ]]; then
+    export WINEDLLOVERRIDES="version=n,b;${WINEDLLOVERRIDES}"
+  else
+    export WINEDLLOVERRIDES="version=n,b"
+  fi
 fi
 
 exec "$@"

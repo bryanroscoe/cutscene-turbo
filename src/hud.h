@@ -5,9 +5,10 @@
 
 // Zero-asset GDI+ speed badge HUD (works identically on Windows 10/11 and Steam Deck Gamescope).
 // - Pre-renders crisp rounded pill bitmaps ("1.5x" .. "4.0x") plus a 100% transparent blank DIB.
-// - Maps g_hwndOSD ONCE at startup with SourceConstantAlpha=255 always (never toggles X11 map
-//   state or _NET_WM_WINDOW_OPACITY, preventing Gamescope from dropping KeyRelease events).
-// - Sets GWLP_HWNDPARENT ONCE before initial show.
+// - Maps g_hwndOSD ONCE per game window with SourceConstantAlpha=255 always (never toggles X11
+//   map state or _NET_WM_WINDOW_OPACITY, preventing Gamescope from dropping KeyRelease events).
+// - M4 fix: if a splash screen previously owned g_hwndOSD and closes (destroying the owned HUD),
+//   automatically recreates g_hwndOSD and attaches to the new main game window.
 
 namespace TurboHud {
 
@@ -15,8 +16,10 @@ static constexpr int kPillW = 92;
 static constexpr int kPillH = 30;
 static constexpr int kNumPresets = 6;
 
+static HINSTANCE g_hInst = NULL;
 static ULONG_PTR g_gdipToken = 0;
 static HWND g_hwndOSD = NULL;
+static HWND g_ownerHwnd = NULL;
 static HBITMAP g_pillBmps[kNumPresets] = {};
 static HBITMAP g_blankBmp = NULL;
 static bool g_shownOnce = false;
@@ -46,7 +49,7 @@ static HBITMAP RenderSpeedPillBitmap(double speed) {
     g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
     g.Clear(Color(0, 0, 0, 0));
 
-    // Rounded pill background (semi-transparent dark slate with subtle cyan/gold border)
+    // Rounded pill background (semi-transparent dark slate with subtle cyan border)
     const REAL r = 10.0f;
     const REAL x = 1.0f, y = 1.0f, w = (REAL)kPillW - 2.0f, h = (REAL)kPillH - 2.0f;
     GraphicsPath path;
@@ -86,10 +89,29 @@ static HBITMAP RenderSpeedPillBitmap(double speed) {
 
 static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     if (uMsg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+    if (uMsg == WM_NCDESTROY && hwnd == g_hwndOSD) {
+        g_hwndOSD = NULL;
+        g_ownerHwnd = NULL;
+        g_shownOnce = false;
+    }
     return DefWindowProcW(hwnd, uMsg, wParam, lParam);
 }
 
+static bool CreateOverlayWindow() {
+    if (g_hwndOSD && IsWindow(g_hwndOSD)) return true;
+    g_hwndOSD = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+        L"CutsceneTurboOSD", L"", WS_POPUP,
+        0, 0, kPillW, kPillH,
+        NULL, NULL, g_hInst, NULL
+    );
+    g_ownerHwnd = NULL;
+    g_shownOnce = false;
+    return g_hwndOSD != NULL;
+}
+
 static void Init(HINSTANCE hMod, const double* presets) {
+    g_hInst = hMod;
     Gdiplus::GdiplusStartupInput input;
     Gdiplus::GdiplusStartup(&g_gdipToken, &input, NULL);
 
@@ -105,23 +127,35 @@ static void Init(HINSTANCE hMod, const double* presets) {
     wc.lpszClassName = L"CutsceneTurboOSD";
     RegisterClassExW(&wc);
 
-    g_hwndOSD = CreateWindowExW(
-        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-        L"CutsceneTurboOSD", L"", WS_POPUP,
-        0, 0, kPillW, kPillH,
-        NULL, NULL, hMod, NULL
-    );
-    g_shownOnce = false;
+    CreateOverlayWindow();
+}
+
+static bool NeedsRecreate(HWND game) {
+    if (!g_hwndOSD || !IsWindow(g_hwndOSD)) return true;
+    if (g_ownerHwnd && !IsWindow(g_ownerHwnd)) return true;
+    if (g_shownOnce && game && IsWindow(game) && g_ownerHwnd && game != g_ownerHwnd && !IsWindowVisible(g_ownerHwnd))
+        return true;
+    return false;
 }
 
 static void Render(HWND game, bool visible, int presetIdx) {
-    if (!g_hwndOSD) return;
+    if (NeedsRecreate(game)) {
+        if (g_hwndOSD && IsWindow(g_hwndOSD)) {
+            DestroyWindow(g_hwndOSD);
+        }
+        g_hwndOSD = NULL;
+        g_ownerHwnd = NULL;
+        g_shownOnce = false;
+        if (!CreateOverlayWindow()) return;
+    }
+
     if (presetIdx < 0 || presetIdx >= kNumPresets) presetIdx = 0;
     HBITMAP bmp = (visible && g_pillBmps[presetIdx]) ? g_pillBmps[presetIdx] : g_blankBmp;
     if (!bmp) return;
 
     if (!g_shownOnce && game && IsWindow(game)) {
         SetWindowLongPtrW(g_hwndOSD, GWLP_HWNDPARENT, (LONG_PTR)game);
+        g_ownerHwnd = game;
     }
 
     POINT pt = {0, 0};
@@ -158,7 +192,10 @@ static void Render(HWND game, bool visible, int presetIdx) {
 }
 
 static void Destroy() {
-    if (g_hwndOSD) { DestroyWindow(g_hwndOSD); g_hwndOSD = NULL; }
+    if (g_hwndOSD && IsWindow(g_hwndOSD)) { DestroyWindow(g_hwndOSD); }
+    g_hwndOSD = NULL;
+    g_ownerHwnd = NULL;
+    g_shownOnce = false;
     if (g_blankBmp) { DeleteObject(g_blankBmp); g_blankBmp = NULL; }
     for (int i = 0; i < kNumPresets; ++i) {
         if (g_pillBmps[i]) { DeleteObject(g_pillBmps[i]); g_pillBmps[i] = NULL; }

@@ -1,0 +1,9 @@
+*.o
+*.dll
+*.lib
+*.exe
+*.tmp
+cutscene_turbo_status.ini
+zig-*
+zig.tar.xz
+build/

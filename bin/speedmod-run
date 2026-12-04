@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Thin Steam Deck / Linux Proton launch wrapper for cutscene-turbo.
+# Usage in Steam Launch Options (works with stock Proton, Experimental, GE-Proton):
+#   /home/deck/.local/share/cutscene-turbo/bin/speedmod-run %command%
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+DLL="$ROOT/version.dll"
+DEFAULT_INI="$ROOT/cutscene_turbo.ini"
+
+if [[ ! -f "$DLL" ]]; then
+  echo "[cutscene-turbo] version.dll missing at $DLL; launching unmodified" >&2
+  exec "$@"
+fi
+
+# Locate the Windows game executable in the Proton command line (last *.exe arg).
+GAME_EXE=""
+for arg in "$@"; do
+  if [[ "$arg" == *.exe || "$arg" == *.EXE ]]; then
+    if [[ -f "$arg" ]]; then
+      GAME_EXE="$arg"
+    fi
+  fi
+done
+
+# For Unreal Engine games with a top-level launcher stub (e.g. Game.exe -> Game/Binaries/Win64/*-Win64-Shipping.exe),
+# prefer the Win64 Shipping executable directory if present so version.dll loads into the actual game process.
+TARGET_DIR=""
+if [[ -n "$GAME_EXE" ]]; then
+  GAME_ROOT="$(dirname "$GAME_EXE")"
+  SHIPPING="$(find "$GAME_ROOT" -maxdepth 4 -type f -name '*-Win64-Shipping.exe' 2>/dev/null | head -n 1 || true)"
+  if [[ -n "$SHIPPING" ]]; then
+    TARGET_DIR="$(dirname "$SHIPPING")"
+  else
+    TARGET_DIR="$GAME_ROOT"
+  fi
+fi
+
+if [[ -n "$TARGET_DIR" && -d "$TARGET_DIR" ]]; then
+  ln -sfn "$DLL" "$TARGET_DIR/version.dll"
+  # Symlink per-game config from ~/.config/cutscene-turbo/<AppId>.ini, else default INI (if user hasn't placed one).
+  APP_ID="${SteamAppId:-${SteamGameId:-}}"
+  PER_GAME_INI="${HOME}/.config/cutscene-turbo/${APP_ID}.ini"
+  if [[ -n "$APP_ID" && -f "$PER_GAME_INI" ]]; then
+    ln -sfn "$PER_GAME_INI" "$TARGET_DIR/cutscene_turbo.ini"
+  elif [[ -f "$DEFAULT_INI" && ! -e "$TARGET_DIR/cutscene_turbo.ini" ]]; then
+    ln -sfn "$DEFAULT_INI" "$TARGET_DIR/cutscene_turbo.ini"
+  fi
+fi
+
+# Preserve any existing WINEDLLOVERRIDES while enabling native-then-builtin version.dll.
+if [[ -n "${WINEDLLOVERRIDES:-}" ]]; then
+  export WINEDLLOVERRIDES="version=n,b;${WINEDLLOVERRIDES}"
+else
+  export WINEDLLOVERRIDES="version=n,b"
+fi
+
+exec "$@"

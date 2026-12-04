@@ -1,0 +1,512 @@
+#include <windows.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <atomic>
+
+#include "deck_input.h"
+#include "clock_hook.h"
+#include "wasapi_hook.h"
+#include "hud.h"
+
+#ifndef CUTSCENE_TURBO_BUILD
+#define CUTSCENE_TURBO_BUILD "0.1.0-20261203"
+#endif
+
+static HINSTANCE g_hModule = NULL;
+static std::atomic<HMODULE> g_realVersion{NULL};
+static std::atomic<bool> g_running{true};
+static HANDLE g_hControlThread = NULL;
+static HANDLE g_hHudThread = NULL;
+
+// ============================================================================
+// version.dll Proxy (thread-safe, self-load-guarded)
+// ============================================================================
+static HMODULE LoadSystemVersionDll(void) {
+    HMODULE mod = g_realVersion.load(std::memory_order_acquire);
+    if (mod) return mod;
+
+    wchar_t sysPath[MAX_PATH];
+    if (!GetSystemDirectoryW(sysPath, MAX_PATH)) return NULL;
+    wcscat_s(sysPath, MAX_PATH, L"\\version.dll");
+    HMODULE loaded = LoadLibraryW(sysPath);
+    if (!loaded || loaded == g_hModule) {
+        if (loaded == g_hModule) FreeLibrary(loaded);
+        return NULL;
+    }
+    HMODULE expected = NULL;
+    if (!g_realVersion.compare_exchange_strong(expected, loaded, std::memory_order_acq_rel)) {
+        FreeLibrary(loaded);
+        return expected;
+    }
+    return loaded;
+}
+
+template <typename Fn>
+static Fn ResolveVer(const char* name) {
+    HMODULE m = LoadSystemVersionDll();
+    return m ? (Fn)GetProcAddress(m, name) : NULL;
+}
+
+extern "C" {
+BOOL WINAPI Proxy_GetFileVersionInfoA(LPCSTR f, DWORD h, DWORD l, LPVOID d) {
+    auto fn = ResolveVer<decltype(&Proxy_GetFileVersionInfoA)>("GetFileVersionInfoA");
+    return fn ? fn(f, h, l, d) : FALSE;
+}
+BOOL WINAPI Proxy_GetFileVersionInfoW(LPCWSTR f, DWORD h, DWORD l, LPVOID d) {
+    auto fn = ResolveVer<decltype(&Proxy_GetFileVersionInfoW)>("GetFileVersionInfoW");
+    return fn ? fn(f, h, l, d) : FALSE;
+}
+int WINAPI Proxy_GetFileVersionInfoByHandle(int flags, LPCWSTR f, HINSTANCE* h, LPVOID d) {
+    auto fn = ResolveVer<decltype(&Proxy_GetFileVersionInfoByHandle)>("GetFileVersionInfoByHandle");
+    return fn ? fn(flags, f, h, d) : 0;
+}
+BOOL WINAPI Proxy_GetFileVersionInfoExA(DWORD fl, LPCSTR f, DWORD h, DWORD l, LPVOID d) {
+    auto fn = ResolveVer<decltype(&Proxy_GetFileVersionInfoExA)>("GetFileVersionInfoExA");
+    return fn ? fn(fl, f, h, l, d) : FALSE;
+}
+BOOL WINAPI Proxy_GetFileVersionInfoExW(DWORD fl, LPCWSTR f, DWORD h, DWORD l, LPVOID d) {
+    auto fn = ResolveVer<decltype(&Proxy_GetFileVersionInfoExW)>("GetFileVersionInfoExW");
+    return fn ? fn(fl, f, h, l, d) : FALSE;
+}
+DWORD WINAPI Proxy_GetFileVersionInfoSizeA(LPCSTR f, LPDWORD h) {
+    auto fn = ResolveVer<decltype(&Proxy_GetFileVersionInfoSizeA)>("GetFileVersionInfoSizeA");
+    return fn ? fn(f, h) : 0;
+}
+DWORD WINAPI Proxy_GetFileVersionInfoSizeW(LPCWSTR f, LPDWORD h) {
+    auto fn = ResolveVer<decltype(&Proxy_GetFileVersionInfoSizeW)>("GetFileVersionInfoSizeW");
+    return fn ? fn(f, h) : 0;
+}
+DWORD WINAPI Proxy_GetFileVersionInfoSizeExA(DWORD fl, LPCSTR f, LPDWORD h) {
+    auto fn = ResolveVer<decltype(&Proxy_GetFileVersionInfoSizeExA)>("GetFileVersionInfoSizeExA");
+    return fn ? fn(fl, f, h) : 0;
+}
+DWORD WINAPI Proxy_GetFileVersionInfoSizeExW(DWORD fl, LPCWSTR f, LPDWORD h) {
+    auto fn = ResolveVer<decltype(&Proxy_GetFileVersionInfoSizeExW)>("GetFileVersionInfoSizeExW");
+    return fn ? fn(fl, f, h) : 0;
+}
+DWORD WINAPI Proxy_VerFindFileA(DWORD fl, LPCSTR fnm, LPCSTR wd, LPCSTR ad, LPSTR cd, PUINT cl, LPSTR dd, PUINT dl) {
+    auto fn = ResolveVer<decltype(&Proxy_VerFindFileA)>("VerFindFileA");
+    return fn ? fn(fl, fnm, wd, ad, cd, cl, dd, dl) : 0;
+}
+DWORD WINAPI Proxy_VerFindFileW(DWORD fl, LPCWSTR fnm, LPCWSTR wd, LPCWSTR ad, LPWSTR cd, PUINT cl, LPWSTR dd, PUINT dl) {
+    auto fn = ResolveVer<decltype(&Proxy_VerFindFileW)>("VerFindFileW");
+    return fn ? fn(fl, fnm, wd, ad, cd, cl, dd, dl) : 0;
+}
+DWORD WINAPI Proxy_VerInstallFileA(DWORD fl, LPCSTR sf, LPCSTR df, LPCSTR sd, LPCSTR dd, LPCSTR cd, LPSTR tf, PUINT tl) {
+    auto fn = ResolveVer<decltype(&Proxy_VerInstallFileA)>("VerInstallFileA");
+    return fn ? fn(fl, sf, df, sd, dd, cd, tf, tl) : 0;
+}
+DWORD WINAPI Proxy_VerInstallFileW(DWORD fl, LPCWSTR sf, LPCWSTR df, LPCWSTR sd, LPCWSTR dd, LPCWSTR cd, LPWSTR tf, PUINT tl) {
+    auto fn = ResolveVer<decltype(&Proxy_VerInstallFileW)>("VerInstallFileW");
+    return fn ? fn(fl, sf, df, sd, dd, cd, tf, tl) : 0;
+}
+DWORD WINAPI Proxy_VerLanguageNameA(DWORD lang, LPSTR buf, DWORD sz) {
+    auto fn = ResolveVer<decltype(&Proxy_VerLanguageNameA)>("VerLanguageNameA");
+    return fn ? fn(lang, buf, sz) : 0;
+}
+DWORD WINAPI Proxy_VerLanguageNameW(DWORD lang, LPWSTR buf, DWORD sz) {
+    auto fn = ResolveVer<decltype(&Proxy_VerLanguageNameW)>("VerLanguageNameW");
+    return fn ? fn(lang, buf, sz) : 0;
+}
+BOOL WINAPI Proxy_VerQueryValueA(LPCVOID b, LPCSTR s, LPVOID* p, PUINT l) {
+    auto fn = ResolveVer<decltype(&Proxy_VerQueryValueA)>("VerQueryValueA");
+    return fn ? fn(b, s, p, l) : FALSE;
+}
+BOOL WINAPI Proxy_VerQueryValueW(LPCVOID b, LPCWSTR s, LPVOID* p, PUINT l) {
+    auto fn = ResolveVer<decltype(&Proxy_VerQueryValueW)>("VerQueryValueW");
+    return fn ? fn(b, s, p, l) : FALSE;
+}
+} // extern "C"
+
+// ============================================================================
+// Anti-Cheat Guard (single-player tool only)
+// ============================================================================
+static bool IsAntiCheatPresent(void) {
+    static const wchar_t* kMods[] = {
+        L"EasyAntiCheat.dll", L"EasyAntiCheat_x64.dll", L"EasyAntiCheat_EOS_Setup.dll",
+        L"BEClient_x64.dll", L"BEClient.dll", L"BEDaisy.sys", L"vgc.dll"
+    };
+    for (const wchar_t* name : kMods) {
+        if (GetModuleHandleW(name)) return true;
+    }
+    return false;
+}
+
+// ============================================================================
+// Config & Shared State
+// ============================================================================
+static const double g_presets[TurboHud::kNumPresets] = { 1.5, 2.0, 2.5, 3.0, 3.5, 4.0 };
+static int g_presetIdx = 0; // Default 1.5x (podcast-grade cutscene speed)
+static int g_cutscenePresetIdx = 0; // F4 / L5 direct jump -> 1.5x
+static bool g_turboEnabled = false;
+static unsigned long g_toggleCount = 0;
+static unsigned g_toggleKey = VK_F1;
+static unsigned g_fasterKey = VK_F2;
+static unsigned g_slowerKey = VK_F3;
+static unsigned g_presetKey = VK_F4;
+static bool g_showHud = true;
+static AudioDspMode g_audioMode = AudioDspMode::Sonic;
+
+static CRITICAL_SECTION g_stateLock;
+static bool g_stateLockInit = false;
+static TurboInput g_input;
+static HHOOK g_kbHook = NULL;
+static std::atomic<bool> g_kbHookActive{false};
+static unsigned g_repeatGuardMs = 200;
+static unsigned long g_hookEvents = 0;
+
+struct HudSnapshot {
+    bool enabled = false;
+    int presetIdx = 0;
+    unsigned rev = 0;
+};
+static HudSnapshot g_hudSnap;
+
+struct StatusSnapshot {
+    double activeSpeed = 1.0;
+    double selectedSpeed = 1.5;
+    bool enabled = false;
+    unsigned long toggleCount = 0;
+    bool kbHook = false;
+    bool qpcHook = false;
+    unsigned overflow = 0;
+    unsigned long hookEvents = 0;
+    unsigned stateRev = 0;
+    unsigned eventRev = 0;
+};
+static StatusSnapshot g_statusSnap;
+
+static void LoadConfig(void) {
+    wchar_t iniPath[MAX_PATH] = {};
+    if (GetModuleFileNameW(g_hModule, iniPath, MAX_PATH)) {
+        wchar_t* slash = wcsrchr(iniPath, L'\\');
+        if (slash) *(slash + 1) = L'\0';
+        wcscat_s(iniPath, MAX_PATH, L"cutscene_turbo.ini");
+    }
+    if (GetFileAttributesW(iniPath) == INVALID_FILE_ATTRIBUTES) {
+        if (GetModuleFileNameW(NULL, iniPath, MAX_PATH)) {
+            wchar_t* slash = wcsrchr(iniPath, L'\\');
+            if (slash) *(slash + 1) = L'\0';
+            wcscat_s(iniPath, MAX_PATH, L"cutscene_turbo.ini");
+        }
+    }
+
+    wchar_t buf[128];
+    GetPrivateProfileStringW(L"CutsceneTurbo", L"SpeedMultiplier", L"1.5", buf, 128, iniPath);
+    double spd = _wtof(buf);
+    for (int i = 0; i < TurboHud::kNumPresets; ++i) {
+        if (fabs(spd - g_presets[i]) < 0.1) { g_presetIdx = i; break; }
+    }
+
+    GetPrivateProfileStringW(L"CutsceneTurbo", L"CutscenePresetSpeed", L"1.5", buf, 128, iniPath);
+    double pspd = _wtof(buf);
+    for (int i = 0; i < TurboHud::kNumPresets; ++i) {
+        if (fabs(pspd - g_presets[i]) < 0.1) { g_cutscenePresetIdx = i; break; }
+    }
+
+    GetPrivateProfileStringW(L"CutsceneTurbo", L"ToggleKey", L"0x70", buf, 128, iniPath);
+    unsigned k = (unsigned)wcstoul(buf, NULL, 0);
+    if (k > 0 && k < 256) g_toggleKey = k;
+
+    GetPrivateProfileStringW(L"CutsceneTurbo", L"FasterKey", L"0x71", buf, 128, iniPath);
+    k = (unsigned)wcstoul(buf, NULL, 0);
+    if (k > 0 && k < 256) g_fasterKey = k;
+
+    GetPrivateProfileStringW(L"CutsceneTurbo", L"SlowerKey", L"0x72", buf, 128, iniPath);
+    k = (unsigned)wcstoul(buf, NULL, 0);
+    if (k > 0 && k < 256) g_slowerKey = k;
+
+    GetPrivateProfileStringW(L"CutsceneTurbo", L"CutscenePresetKey", L"0x73", buf, 128, iniPath);
+    k = (unsigned)wcstoul(buf, NULL, 0);
+    if (k > 0 && k < 256) g_presetKey = k;
+
+    g_showHud = (GetPrivateProfileIntW(L"CutsceneTurbo", L"ShowHud", 1, iniPath) != 0);
+
+    GetPrivateProfileStringW(L"CutsceneTurbo", L"AudioStretchMode", L"sonic", buf, 128, iniPath);
+    if (_wcsicmp(buf, L"off") == 0 || _wcsicmp(buf, L"none") == 0) g_audioMode = AudioDspMode::Off;
+    else if (_wcsicmp(buf, L"signalsmith") == 0 || _wcsicmp(buf, L"balanced") == 0) g_audioMode = AudioDspMode::Signalsmith;
+    else g_audioMode = AudioDspMode::Sonic;
+}
+
+static BOOL CALLBACK FindGameWindowCb(HWND hwnd, LPARAM lParam) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == GetCurrentProcessId() && IsWindowVisible(hwnd) && hwnd != TurboHud::g_hwndOSD) {
+        RECT rc = {};
+        GetClientRect(hwnd, &rc);
+        if ((rc.right - rc.left) > 400 && (rc.bottom - rc.top) > 300) {
+            *(HWND*)lParam = hwnd;
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+static HWND FindGameWindow(void) {
+    HWND found = NULL;
+    EnumWindows(FindGameWindowCb, (LPARAM)&found);
+    return found;
+}
+
+static const char* AudioModeName(AudioDspMode m) {
+    if (m == AudioDspMode::Sonic) return "sonic";
+    if (m == AudioDspMode::Signalsmith) return "signalsmith";
+    return "off";
+}
+
+static void WriteStatusAtomic(const StatusSnapshot& s) {
+    wchar_t finalPath[MAX_PATH] = {};
+    if (!GetModuleFileNameW(g_hModule, finalPath, MAX_PATH)) return;
+    wchar_t* slash = wcsrchr(finalPath, L'\\');
+    if (!slash) return;
+    *(slash + 1) = L'\0';
+    wchar_t tmpPath[MAX_PATH] = {};
+    wcscpy_s(tmpPath, MAX_PATH, finalPath);
+    wcscat_s(finalPath, MAX_PATH, L"cutscene_turbo_status.ini");
+    wcscat_s(tmpPath, MAX_PATH, L"cutscene_turbo_status.ini.tmp");
+
+    WasapiHook::AudioTelemetry at = WasapiHook::GetTelemetry();
+    char buf[768];
+    int n = snprintf(buf, sizeof(buf),
+        "[CutsceneTurbo]\n"
+        "ActiveSpeed=%.1f\n"
+        "SelectedSpeed=%.1f\n"
+        "Enabled=%d\n"
+        "ToggleCount=%lu\n"
+        "CaptureHook=%d\n"
+        "HookInputEvents=%lu\n"
+        "InputOverflow=%u\n"
+        "QpcHooked=%d\n"
+        "AudioMode=%s\n"
+        "AudioHooked=%d\n"
+        "AudioRenderStreams=%d\n"
+        "AudioAppFrames=%llu\n"
+        "AudioDevFrames=%llu\n"
+        "AudioExtraWakes=%u\n"
+        "AudioAutoBypasses=%u\n"
+        "AudioDeviceErrors=%u\n"
+        "Build=%s\n",
+        s.activeSpeed, s.selectedSpeed, s.enabled ? 1 : 0, s.toggleCount,
+        s.kbHook ? 1 : 0, s.hookEvents, s.overflow, s.qpcHook ? 1 : 0,
+        AudioModeName(g_audioMode), at.hooked ? 1 : 0, at.renderStreams,
+        (unsigned long long)at.appFrames, (unsigned long long)at.devFrames,
+        at.extraWakes, at.autoBypasses, at.deviceErrors, CUTSCENE_TURBO_BUILD);
+    if (n <= 0 || n >= (int)sizeof(buf)) return;
+
+    HANDLE f = CreateFileW(tmpPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        BOOL ok = WriteFile(f, buf, (DWORD)n, &written, NULL);
+        CloseHandle(f);
+        if (ok && written == (DWORD)n) {
+            MoveFileExW(tmpPath, finalPath, MOVEFILE_REPLACE_EXISTING);
+        }
+    }
+}
+
+static LRESULT CALLBACK LowLevelKeyboardProc(int code, WPARAM msg, LPARAM lParam) {
+    if (code == HC_ACTION) {
+        const KBDLLHOOKSTRUCT* k = (const KBDLLHOOKSTRUCT*)lParam;
+        bool down = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
+        bool up = (msg == WM_KEYUP || msg == WM_SYSKEYUP);
+        if (down || up) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+            EnterCriticalSection(&g_stateLock);
+            if (k->vkCode == g_toggleKey || k->vkCode == g_fasterKey ||
+                k->vkCode == g_slowerKey || k->vkCode == g_presetKey) {
+                ++g_hookEvents;
+            }
+            g_input.Key(k->vkCode, down, pid == GetCurrentProcessId(),
+                        g_toggleKey, g_fasterKey, g_slowerKey, g_presetKey,
+                        (unsigned)k->time, g_repeatGuardMs);
+            LeaveCriticalSection(&g_stateLock);
+        }
+    }
+    return CallNextHookEx(g_kbHook, code, msg, lParam);
+}
+
+static DWORD WINAPI HudAndStatusThread(LPVOID) {
+    if (g_showHud) TurboHud::Init(g_hModule, g_presets);
+
+    unsigned lastHudRev = ~0U;
+    unsigned lastStateRev = ~0U;
+    unsigned lastEventRev = ~0U;
+    ULONGLONG lastWriteMs = 0;
+    ULONGLONG lastEnumMs = 0;
+    HWND cachedGame = NULL;
+    RECT lastRect = {};
+
+    while (g_running.load(std::memory_order_acquire)) {
+        MSG m;
+        for (int i = 0; i < 64 && PeekMessageW(&m, NULL, 0, 0, PM_REMOVE); ++i) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+
+        ULONGLONG nowMs = ClockHook::RealTick64();
+        if (g_showHud) {
+            if (!cachedGame || !IsWindow(cachedGame) || (!IsWindowVisible(cachedGame) && (nowMs - lastEnumMs) >= 1000)) {
+                if (!cachedGame || (nowMs - lastEnumMs) >= 250) {
+                    cachedGame = FindGameWindow();
+                    lastEnumMs = nowMs;
+                }
+            }
+        }
+
+        EnterCriticalSection(&g_stateLock);
+        HudSnapshot hud = g_hudSnap;
+        StatusSnapshot st = g_statusSnap;
+        LeaveCriticalSection(&g_stateLock);
+
+        if (g_showHud && cachedGame && IsWindow(cachedGame)) {
+            RECT rc = {};
+            GetWindowRect(cachedGame, &rc);
+            bool geomChanged = (memcmp(&rc, &lastRect, sizeof(rc)) != 0);
+            if (!TurboHud::g_shownOnce || hud.rev != lastHudRev || geomChanged) {
+                TurboHud::Render(cachedGame, hud.enabled, hud.presetIdx);
+                lastHudRev = hud.rev;
+                lastRect = rc;
+            }
+        }
+
+        bool stateDirty = (st.stateRev != lastStateRev);
+        bool eventDirty = (st.eventRev != lastEventRev) && ((nowMs - lastWriteMs) >= 200);
+        bool periodicDirty = (nowMs - lastWriteMs) >= 1000;
+        if (stateDirty || eventDirty || periodicDirty) {
+            WriteStatusAtomic(st);
+            lastStateRev = st.stateRev;
+            lastEventRev = st.eventRev;
+            lastWriteMs = nowMs;
+        }
+
+        MsgWaitForMultipleObjectsEx(0, NULL, 16, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    }
+
+    if (g_showHud) TurboHud::Destroy();
+    return 0;
+}
+
+static DWORD WINAPI ControlThread(LPVOID) {
+    // Load config and verify no anti-cheat is present (outside DllMain loader lock!).
+    LoadConfig();
+    if (IsAntiCheatPresent()) return 0;
+
+    // Install game-scoped clock hooks & zero-pump-thread WASAPI COM vtable hooks.
+    ClockHook::Install();
+    if (g_audioMode != AudioDspMode::Off) {
+        WasapiHook::Install(g_audioMode);
+    }
+
+    DWORD delaySetting = 0;
+    if (SystemParametersInfoW(SPI_GETKEYBOARDDELAY, 0, &delaySetting, 0)) {
+        unsigned osDelayMs = (delaySetting <= 3 ? (delaySetting + 1) * 250U : 250U);
+        g_repeatGuardMs = (osDelayMs > 50U) ? (osDelayMs - 50U) : 200U;
+    }
+
+    g_kbHook = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyboardProc, g_hModule, 0);
+    g_kbHookActive.store(g_kbHook != NULL, std::memory_order_release);
+
+    g_hHudThread = CreateThread(NULL, 0, HudAndStatusThread, NULL, 0, NULL);
+
+    double reportedSpeed = -1.0;
+    bool reportedEnabled = false;
+    unsigned long reportedToggles = ~0UL;
+    unsigned long reportedEvents = ~0UL;
+
+    // Publish initial status snapshot
+    EnterCriticalSection(&g_stateLock);
+    g_statusSnap.activeSpeed = 1.0;
+    g_statusSnap.selectedSpeed = g_presets[g_presetIdx];
+    g_statusSnap.enabled = false;
+    g_statusSnap.kbHook = g_kbHookActive.load(std::memory_order_relaxed);
+    g_statusSnap.qpcHook = ClockHook::g_qpcHooked.load(std::memory_order_relaxed);
+    ++g_statusSnap.stateRev;
+    LeaveCriticalSection(&g_stateLock);
+
+    while (g_running.load(std::memory_order_acquire)) {
+        MSG m;
+        for (int i = 0; i < 64 && PeekMessageW(&m, NULL, 0, 0, PM_REMOVE); ++i) {
+            if (m.message == WM_QUIT) { g_running.store(false, std::memory_order_release); break; }
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+        if (!g_running.load(std::memory_order_acquire)) break;
+
+        bool changed = false;
+        for (;;) {
+            EnterCriticalSection(&g_stateLock);
+            TurboAction act = g_input.Pop();
+            LeaveCriticalSection(&g_stateLock);
+            if (act == TurboAction::None) break;
+
+            changed = true;
+            if (act == TurboAction::Toggle) {
+                g_turboEnabled = !g_turboEnabled;
+                ++g_toggleCount;
+            } else if (act == TurboAction::CutscenePreset) {
+                g_presetIdx = g_cutscenePresetIdx;
+                g_turboEnabled = true;
+            } else if (act == TurboAction::Faster) {
+                if (g_presetIdx < TurboHud::kNumPresets - 1) ++g_presetIdx;
+            } else if (act == TurboAction::Slower) {
+                if (g_presetIdx > 0) --g_presetIdx;
+            }
+            ClockHook::SetSpeed(g_turboEnabled ? g_presets[g_presetIdx] : 1.0);
+        }
+
+        EnterCriticalSection(&g_stateLock);
+        if (changed) {
+            g_hudSnap.enabled = g_turboEnabled;
+            g_hudSnap.presetIdx = g_presetIdx;
+            ++g_hudSnap.rev;
+        }
+        unsigned long ev = g_hookEvents;
+        double sel = g_presets[g_presetIdx];
+        bool stCh = (reportedSpeed != sel || reportedEnabled != g_turboEnabled || reportedToggles != g_toggleCount);
+        bool evCh = (reportedEvents != ev);
+        if (stCh || evCh) {
+            g_statusSnap.activeSpeed = ClockHook::GetActiveSpeed();
+            g_statusSnap.selectedSpeed = sel;
+            g_statusSnap.enabled = g_turboEnabled;
+            g_statusSnap.toggleCount = g_toggleCount;
+            g_statusSnap.kbHook = g_kbHookActive.load(std::memory_order_relaxed);
+            g_statusSnap.qpcHook = ClockHook::g_qpcHooked.load(std::memory_order_relaxed);
+            g_statusSnap.overflow = g_input.overflow;
+            g_statusSnap.hookEvents = ev;
+            if (stCh) ++g_statusSnap.stateRev;
+            if (evCh) ++g_statusSnap.eventRev;
+            reportedSpeed = sel;
+            reportedEnabled = g_turboEnabled;
+            reportedToggles = g_toggleCount;
+            reportedEvents = ev;
+        }
+        LeaveCriticalSection(&g_stateLock);
+
+        MsgWaitForMultipleObjectsEx(0, NULL, 8, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    }
+
+    if (g_kbHook) { UnhookWindowsHookEx(g_kbHook); g_kbHook = NULL; g_kbHookActive = false; }
+    return 0;
+}
+
+BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpReserved) {
+    if (fdwReason == DLL_PROCESS_ATTACH) {
+        g_hModule = hinstDLL;
+        DisableThreadLibraryCalls(hinstDLL);
+        // Pin module so FreeLibrary never unmaps live COM vtable hooks.
+        HMODULE pinned = NULL;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                           (LPCWSTR)&DllMain, &pinned);
+        InitializeCriticalSection(&g_stateLock);
+        g_stateLockInit = true;
+        // Do all heavy setup (config, MinHook, COM vtable bootstrap, GDI+) on ControlThread,
+        // never under the Windows loader lock!
+        g_hControlThread = CreateThread(NULL, 0, ControlThread, NULL, 0, NULL);
+    } else if (fdwReason == DLL_PROCESS_DETACH && !lpReserved) {
+        g_running.store(false, std::memory_order_release);
+    }
+    return TRUE;
+}

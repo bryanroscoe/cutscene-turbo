@@ -4,7 +4,10 @@
 #include <stdio.h>
 
 // Zero-asset GDI+ speed badge HUD (works identically on Windows 10/11 and Steam Deck Gamescope).
-// - Pre-renders crisp rounded pill bitmaps ("1.5x" .. "4.0x") plus a 100% transparent blank DIB.
+// - Pre-renders crisp rounded pill bitmaps ("1.5x" .. "4.0x") in two states:
+//     * Audio speed-up ON:  cyan border + 3-bar vector waveform icon
+//     * Audio speed-up OFF: warm amber border + muted bars (native 1.0x audio)
+//   plus a 100% transparent blank DIB.
 // - Maps g_hwndOSD ONCE per game window with SourceConstantAlpha=255 always (never toggles X11
 //   map state or _NET_WM_WINDOW_OPACITY, preventing Gamescope from dropping KeyRelease events).
 // - M4 fix: if a splash screen previously owned g_hwndOSD and closes (destroying the owned HUD),
@@ -12,7 +15,7 @@
 
 namespace TurboHud {
 
-static constexpr int kPillW = 92;
+static constexpr int kPillW = 104;
 static constexpr int kPillH = 30;
 static constexpr int kNumPresets = 6;
 
@@ -20,7 +23,8 @@ static HINSTANCE g_hInst = NULL;
 static ULONG_PTR g_gdipToken = 0;
 static HWND g_hwndOSD = NULL;
 static HWND g_ownerHwnd = NULL;
-static HBITMAP g_pillBmps[kNumPresets] = {};
+static HBITMAP g_pillBmpsOn[kNumPresets] = {};
+static HBITMAP g_pillBmpsOff[kNumPresets] = {};
 static HBITMAP g_blankBmp = NULL;
 static bool g_shownOnce = false;
 
@@ -41,7 +45,7 @@ static HBITMAP CreateTransparentDIB(int w, int h, void** outBits) {
     return bmp;
 }
 
-static HBITMAP RenderSpeedPillBitmap(double speed) {
+static HBITMAP RenderSpeedPillBitmap(double speed, bool audioStretchOn) {
     using namespace Gdiplus;
     Bitmap bmp(kPillW, kPillH, PixelFormat32bppPARGB);
     Graphics g(&bmp);
@@ -49,7 +53,7 @@ static HBITMAP RenderSpeedPillBitmap(double speed) {
     g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
     g.Clear(Color(0, 0, 0, 0));
 
-    // Rounded pill background (semi-transparent dark slate with subtle cyan border)
+    // Rounded pill background: cyan accent when audio stretch is ON, amber when audio is 1.0x native
     const REAL r = 10.0f;
     const REAL x = 1.0f, y = 1.0f, w = (REAL)kPillW - 2.0f, h = (REAL)kPillH - 2.0f;
     GraphicsPath path;
@@ -60,7 +64,8 @@ static HBITMAP RenderSpeedPillBitmap(double speed) {
     path.CloseFigure();
 
     SolidBrush bgBrush(Color(215, 16, 20, 28));
-    Pen borderPen(Color(230, 96, 195, 255), 1.5f);
+    Color accent = audioStretchOn ? Color(235, 96, 195, 255) : Color(230, 240, 180, 80);
+    Pen borderPen(accent, 1.5f);
     g.FillPath(&bgBrush, &path);
     g.DrawPath(&borderPen, &path);
 
@@ -69,18 +74,35 @@ static HBITMAP RenderSpeedPillBitmap(double speed) {
 
     FontFamily ff(L"Segoe UI");
     FontFamily* useFamily = ff.IsAvailable() ? &ff : (FontFamily*)FontFamily::GenericSansSerif();
-    Font font(useFamily, 13.0f, FontStyleBold, UnitPoint);
+    Font font(useFamily, 12.5f, FontStyleBold, UnitPoint);
     StringFormat fmt;
     fmt.SetAlignment(StringAlignmentCenter);
     fmt.SetLineAlignment(StringAlignmentCenter);
-    RectF rect(0.0f, 0.0f, (REAL)kPillW, (REAL)kPillH);
+    RectF rect(4.0f, 0.0f, (REAL)kPillW - 26.0f, (REAL)kPillH);
 
     SolidBrush shadowBrush(Color(160, 0, 0, 0));
-    RectF shadowRect(1.0f, 1.0f, (REAL)kPillW, (REAL)kPillH);
+    RectF shadowRect(5.0f, 1.0f, (REAL)kPillW - 26.0f, (REAL)kPillH);
     g.DrawString(label, -1, &font, shadowRect, &fmt, &shadowBrush);
 
     SolidBrush textBrush(Color(255, 240, 248, 255));
     g.DrawString(label, -1, &font, rect, &fmt, &textBrush);
+
+    // Font-independent 3-bar vector audio icon on the right side of the pill
+    REAL bx = (REAL)kPillW - 22.0f;
+    REAL cy = (REAL)kPillH * 0.5f;
+    if (audioStretchOn) {
+        SolidBrush barBrush(accent);
+        g.FillRectangle(&barBrush, bx + 0.0f, cy - 3.5f, 2.5f, 7.0f);
+        g.FillRectangle(&barBrush, bx + 4.5f, cy - 6.5f, 2.5f, 13.0f);
+        g.FillRectangle(&barBrush, bx + 9.0f, cy - 4.5f, 2.5f, 9.0f);
+    } else {
+        SolidBrush dimBrush(Color(130, 180, 175, 160));
+        g.FillRectangle(&dimBrush, bx + 0.0f, cy - 3.0f, 2.5f, 6.0f);
+        g.FillRectangle(&dimBrush, bx + 4.5f, cy - 5.5f, 2.5f, 11.0f);
+        g.FillRectangle(&dimBrush, bx + 9.0f, cy - 4.0f, 2.5f, 8.0f);
+        Pen slashPen(accent, 1.6f);
+        g.DrawLine(&slashPen, bx - 1.5f, cy + 6.5f, bx + 13.0f, cy - 6.5f);
+    }
 
     HBITMAP hBmp = NULL;
     bmp.GetHBITMAP(Color(0, 0, 0, 0), &hBmp);
@@ -117,7 +139,8 @@ static void Init(HINSTANCE hMod, const double* presets) {
 
     g_blankBmp = CreateTransparentDIB(kPillW, kPillH, NULL);
     for (int i = 0; i < kNumPresets; ++i) {
-        g_pillBmps[i] = RenderSpeedPillBitmap(presets[i]);
+        g_pillBmpsOn[i] = RenderSpeedPillBitmap(presets[i], true);
+        g_pillBmpsOff[i] = RenderSpeedPillBitmap(presets[i], false);
     }
 
     WNDCLASSEXW wc = {};
@@ -138,7 +161,7 @@ static bool NeedsRecreate(HWND game) {
     return false;
 }
 
-static void Render(HWND game, bool visible, int presetIdx) {
+static void Render(HWND game, bool visible, int presetIdx, bool audioStretchOn) {
     if (NeedsRecreate(game)) {
         if (g_hwndOSD && IsWindow(g_hwndOSD)) {
             DestroyWindow(g_hwndOSD);
@@ -150,7 +173,8 @@ static void Render(HWND game, bool visible, int presetIdx) {
     }
 
     if (presetIdx < 0 || presetIdx >= kNumPresets) presetIdx = 0;
-    HBITMAP bmp = (visible && g_pillBmps[presetIdx]) ? g_pillBmps[presetIdx] : g_blankBmp;
+    HBITMAP pill = audioStretchOn ? g_pillBmpsOn[presetIdx] : g_pillBmpsOff[presetIdx];
+    HBITMAP bmp = (visible && pill) ? pill : g_blankBmp;
     if (!bmp) return;
 
     if (!g_shownOnce && game && IsWindow(game)) {
@@ -198,7 +222,8 @@ static void Destroy() {
     g_shownOnce = false;
     if (g_blankBmp) { DeleteObject(g_blankBmp); g_blankBmp = NULL; }
     for (int i = 0; i < kNumPresets; ++i) {
-        if (g_pillBmps[i]) { DeleteObject(g_pillBmps[i]); g_pillBmps[i] = NULL; }
+        if (g_pillBmpsOn[i]) { DeleteObject(g_pillBmpsOn[i]); g_pillBmpsOn[i] = NULL; }
+        if (g_pillBmpsOff[i]) { DeleteObject(g_pillBmpsOff[i]); g_pillBmpsOff[i] = NULL; }
     }
     if (g_gdipToken) { Gdiplus::GdiplusShutdown(g_gdipToken); g_gdipToken = 0; }
 }

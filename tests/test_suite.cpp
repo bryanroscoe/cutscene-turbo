@@ -61,6 +61,12 @@ static void TestInputQueue() {
     in.Key(F1, false, true, F1, F2, F3, F4, 10400, 200);
     assert(in.Pop() == TurboAction::Toggle);
     assert(in.Pop() == TurboAction::None);
+
+    // F4 triggers ToggleAudio (live audio speed-up toggle)
+    in.Key(F4, true, true, F1, F2, F3, F4, 11000, 200);
+    in.Key(F4, false, true, F1, F2, F3, F4, 11050, 200);
+    assert(in.Pop() == TurboAction::ToggleAudio);
+    assert(in.Pop() == TurboAction::None);
     printf("[PASS] TestInputQueue\n");
 }
 

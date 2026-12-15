@@ -5,14 +5,16 @@
 #
 # Safety guarantees (C1/H1):
 #   - Never aborts before `exec "$@"` even on read-only libraries or exFAT SD cards.
-#   - Never overwrites a foreign `version.dll` (Special K, OptiScaler, ASI loader, etc.)
-#     or a user-edited regular `cutscene_turbo.ini`.
+#   - Never overwrites a foreign `version.dll` / `dwmapi.dll` (Special K, OptiScaler,
+#     UE4SS, ASI loader, etc.) or a user-edited regular `cutscene_turbo.ini`.
+#   - Automatically picks `version.dll` vs `dwmapi.dll` based on the target .exe's
+#     PE static import table (UE5 Shipping binaries often import dwmapi.dll, not version.dll).
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd || true)"
-DLL="$ROOT/version.dll"
 DEFAULT_INI="$ROOT/cutscene_turbo.ini"
 INJECTED=0
+PROXY_NAME=""
 
 file_sha256() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -24,11 +26,12 @@ file_sha256() {
 
 is_our_dll() {
   local dst="$1"
-  local marker="$2"
+  local src_dll="$2"
+  local marker="$3"
   if [[ -L "$dst" ]]; then
     local target
     target="$(readlink "$dst" 2>/dev/null || true)"
-    [[ "$target" == "$DLL" ]] && return 0
+    [[ "$target" == "$src_dll" ]] && return 0
     return 1
   fi
   if [[ -f "$dst" && -f "$marker" ]]; then
@@ -48,8 +51,68 @@ is_our_ini_link() {
   [[ "$target" == "$DEFAULT_INI" || "$target" == "${HOME}/.config/cutscene-turbo/"*.ini ]]
 }
 
-if [[ -z "$ROOT" || ! -f "$DLL" ]]; then
-  echo "[cutscene-turbo] version.dll missing at ${DLL:-<unknown>}; launching unmodified" >&2
+detect_proxy_for_exe() {
+  local exe="$1"
+  if ! command -v python3 >/dev/null 2>&1 || [[ ! -f "$exe" ]]; then
+    return 1
+  fi
+  python3 - "$exe" << 'PY' 2>/dev/null || return 1
+import struct, sys
+
+path = sys.argv[1]
+with open(path, "rb") as f:
+    dos = f.read(64)
+    if len(dos) < 64 or dos[:2] != b"MZ":
+        sys.exit(1)
+    e_lfanew = struct.unpack_from("<I", dos, 0x3C)[0]
+    f.seek(e_lfanew)
+    if f.read(4) != b"PE\0\0":
+        sys.exit(1)
+    coff = struct.unpack("<HHIIIHH", f.read(20))
+    num_sections, opt_size = coff[1], coff[5]
+    opt = f.read(opt_size)
+    magic = struct.unpack_from("<H", opt, 0)[0]
+    dd_off = 112 if magic == 0x20b else 96
+    imp_rva, _ = struct.unpack_from("<II", opt, dd_off + 8)
+    sections = []
+    for _ in range(num_sections):
+        sh = f.read(40)
+        vsize, vaddr, rsize, rptr = struct.unpack_from("<IIII", sh, 8)
+        sections.append((vaddr, max(vsize, rsize), rptr))
+
+    def rva_to_off(rva):
+        for va, sz, rp in sections:
+            if va <= rva < va + sz:
+                return rp + (rva - va)
+        return None
+
+    off = rva_to_off(imp_rva)
+    if off is None:
+        sys.exit(1)
+    imports = set()
+    while True:
+        f.seek(off)
+        desc = struct.unpack("<IIIII", f.read(20))
+        if desc == (0, 0, 0, 0, 0):
+            break
+        noff = rva_to_off(desc[3])
+        if noff is not None:
+            f.seek(noff)
+            dll = f.read(128).split(b"\0", 1)[0].decode("ascii", errors="ignore").lower()
+            imports.add(dll)
+        off += 20
+
+if "version.dll" in imports:
+    print("version")
+elif "dwmapi.dll" in imports:
+    print("dwmapi")
+else:
+    sys.exit(1)
+PY
+}
+
+if [[ -z "$ROOT" || ( ! -f "$ROOT/version.dll" && ! -f "$ROOT/dwmapi.dll" ) ]]; then
+  echo "[cutscene-turbo] proxy DLL missing under ${ROOT:-<unknown>}; launching unmodified" >&2
   exec "$@"
 fi
 
@@ -64,25 +127,60 @@ done
 shopt -u nocasematch
 
 # For Unreal Engine games with a top-level launcher stub (e.g. Game.exe -> Game/Binaries/Win64/*-Win64-Shipping.exe),
-# prefer the Win64 Shipping executable directory if present so version.dll loads into the actual game process.
+# prefer the Win64 Shipping executable so the proxy DLL loads into the actual game process.
+TARGET_EXE=""
 TARGET_DIR=""
 if [[ -n "$GAME_EXE" ]]; then
   GAME_ROOT="$(dirname "$GAME_EXE")"
   SHIPPING="$(find "$GAME_ROOT" -maxdepth 4 -type f -iname '*-Win64-Shipping.exe' 2>/dev/null | head -n 1 || true)"
   if [[ -n "$SHIPPING" ]]; then
-    TARGET_DIR="$(dirname "$SHIPPING")"
+    TARGET_EXE="$SHIPPING"
   else
-    TARGET_DIR="$GAME_ROOT"
+    TARGET_EXE="$GAME_EXE"
+  fi
+  TARGET_DIR="$(dirname "$TARGET_EXE")"
+fi
+
+# Pick proxy DLL name: explicit override -> PE import auto-detect -> fallback.
+WANTED="${CUTSCENE_TURBO_PROXY:-}"
+if [[ "$WANTED" == "version" || "$WANTED" == "dwmapi" ]] && [[ -f "$ROOT/${WANTED}.dll" ]]; then
+  PROXY_NAME="$WANTED"
+elif [[ -n "$TARGET_EXE" ]]; then
+  DETECTED="$(detect_proxy_for_exe "$TARGET_EXE" || true)"
+  if [[ -n "$DETECTED" && -f "$ROOT/${DETECTED}.dll" ]]; then
+    PROXY_NAME="$DETECTED"
+  fi
+fi
+if [[ -z "$PROXY_NAME" ]]; then
+  if [[ -f "$ROOT/version.dll" ]]; then
+    PROXY_NAME="version"
+  else
+    PROXY_NAME="dwmapi"
   fi
 fi
 
-if [[ -n "$TARGET_DIR" && -d "$TARGET_DIR" ]]; then
-  DST_DLL="$TARGET_DIR/version.dll"
-  MARKER="$TARGET_DIR/.cutscene-turbo-owned"
+DLL="$ROOT/${PROXY_NAME}.dll"
+OTHER_NAME="dwmapi"
+[[ "$PROXY_NAME" == "dwmapi" ]] && OTHER_NAME="version"
 
-  if [[ ! -e "$DST_DLL" && ! -L "$DST_DLL" ]] || is_our_dll "$DST_DLL" "$MARKER"; then
+if [[ -n "$TARGET_DIR" && -d "$TARGET_DIR" && -f "$DLL" ]]; then
+  # Remove our own stale symlink/copy of the alternate proxy DLL if present.
+  OTHER_DST="$TARGET_DIR/${OTHER_NAME}.dll"
+  OTHER_SRC="$ROOT/${OTHER_NAME}.dll"
+  OTHER_MARKER="$TARGET_DIR/.cutscene-turbo-owned-${OTHER_NAME}"
+  LEGACY_MARKER="$TARGET_DIR/.cutscene-turbo-owned"
+  if [[ -L "$OTHER_DST" || -f "$OTHER_DST" ]]; then
+    if is_our_dll "$OTHER_DST" "$OTHER_SRC" "$OTHER_MARKER" || is_our_dll "$OTHER_DST" "$OTHER_SRC" "$LEGACY_MARKER"; then
+      rm -f "$OTHER_DST" "$OTHER_MARKER" "$LEGACY_MARKER" 2>/dev/null || true
+    fi
+  fi
+
+  DST_DLL="$TARGET_DIR/${PROXY_NAME}.dll"
+  MARKER="$TARGET_DIR/.cutscene-turbo-owned-${PROXY_NAME}"
+
+  if [[ ! -e "$DST_DLL" && ! -L "$DST_DLL" ]] || is_our_dll "$DST_DLL" "$DLL" "$MARKER" || is_our_dll "$DST_DLL" "$DLL" "$LEGACY_MARKER"; then
     if ln -sfn "$DLL" "$DST_DLL" 2>/dev/null; then
-      rm -f "$MARKER" 2>/dev/null || true
+      rm -f "$MARKER" "$LEGACY_MARKER" 2>/dev/null || true
       INJECTED=1
     elif cp -f "$DLL" "$DST_DLL" 2>/dev/null; then
       # Fallback for filesystems without symlink support (e.g. exFAT microSD cards).
@@ -90,12 +188,13 @@ if [[ -n "$TARGET_DIR" && -d "$TARGET_DIR" ]]; then
       if [[ -n "$dll_hash" ]]; then
         printf '%s\n' "$dll_hash" > "$MARKER" 2>/dev/null || true
       fi
+      rm -f "$LEGACY_MARKER" 2>/dev/null || true
       INJECTED=1
     else
-      echo "[cutscene-turbo] Could not link or copy version.dll into $TARGET_DIR; launching unmodified" >&2
+      echo "[cutscene-turbo] Could not link or copy ${PROXY_NAME}.dll into $TARGET_DIR; launching unmodified" >&2
     fi
   else
-    echo "[cutscene-turbo] Foreign version.dll already exists at $DST_DLL; refusing to overwrite and launching unmodified" >&2
+    echo "[cutscene-turbo] Foreign ${PROXY_NAME}.dll already exists at $DST_DLL; refusing to overwrite and launching unmodified" >&2
   fi
 
   if [[ "$INJECTED" -eq 1 ]]; then
@@ -123,9 +222,9 @@ fi
 # Only add native-then-builtin override if we actually installed our DLL.
 if [[ "$INJECTED" -eq 1 ]]; then
   if [[ -n "${WINEDLLOVERRIDES:-}" ]]; then
-    export WINEDLLOVERRIDES="version=n,b;${WINEDLLOVERRIDES}"
+    export WINEDLLOVERRIDES="${PROXY_NAME}=n,b;${WINEDLLOVERRIDES}"
   else
-    export WINEDLLOVERRIDES="version=n,b"
+    export WINEDLLOVERRIDES="${PROXY_NAME}=n,b"
   fi
 fi
 

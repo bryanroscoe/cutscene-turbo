@@ -3,6 +3,7 @@
 #include <objbase.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <stdio.h>
 #include <atomic>
 #include "MinHook.h"
 #include "wasapi_controller.h"
@@ -35,10 +36,18 @@ static INIT_ONCE g_tableOnce = INIT_ONCE_STATIC_INIT;
 static CRITICAL_SECTION g_tableLock;
 static SRWLOCK g_installLock = SRWLOCK_INIT;
 static StreamEntry* g_entries[kMaxStreams] = {};
-static std::atomic<AudioDspMode> g_dspMode{AudioDspMode::Sonic};
+static std::atomic<AudioDspMode> g_dspMode{AudioDspMode::Signalsmith};
+static std::atomic<bool> g_audioStretchEnabled{true};
 static std::atomic<bool> g_hooksInstalled{false};
 static std::atomic<int> g_renderStreamCount{0};
 static std::atomic<uint64_t> g_lastInstallFailMs{0};
+
+static inline void SetAudioStretchEnabled(bool enabled) {
+    g_audioStretchEnabled.store(enabled, std::memory_order_release);
+}
+static inline bool IsAudioStretchEnabled() {
+    return g_audioStretchEnabled.load(std::memory_order_acquire);
+}
 
 typedef ULONG   (STDMETHODCALLTYPE* PFN_Release)(IUnknown*);
 typedef HRESULT (STDMETHODCALLTYPE* PFN_Initialize)(IAudioClient*, AUDCLNT_SHAREMODE, DWORD, REFERENCE_TIME, REFERENCE_TIME, const WAVEFORMATEX*, LPCGUID);
@@ -394,8 +403,10 @@ static HRESULT STDMETHODCALLTYPE Hook_GetBuffer(IAudioRenderClient* self, UINT32
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_ReleaseBuffer(IAudioRenderClient* self, UINT32 numFrames, DWORD flags) {
-    // H6 fix: never stretch audio if the QPC clock hook is not active!
-    double speed = ClockHook::g_qpcHooked.load(std::memory_order_relaxed)
+    // H6 fix + live audio-stretch toggle: bypass stretching if QPC hook is inactive
+    // OR the user toggled audio speed-up OFF (F4 / L5).
+    double speed = (ClockHook::g_qpcHooked.load(std::memory_order_relaxed) &&
+                    g_audioStretchEnabled.load(std::memory_order_relaxed))
         ? ClockHook::GetActiveSpeed()
         : 1.0;
 
@@ -648,6 +659,7 @@ struct AudioTelemetry {
     uint32_t extraWakes = 0;
     uint32_t autoBypasses = 0;
     uint32_t deviceErrors = 0;
+    char streamsSummary[256] = {};
 };
 
 static AudioTelemetry GetTelemetry() {
@@ -656,14 +668,27 @@ static AudioTelemetry GetTelemetry() {
     t.renderStreams = g_renderStreamCount.load(std::memory_order_relaxed);
     EnsureTableLock();
     EnterCriticalSection(&g_tableLock);
+    size_t off = 0;
+    int idx = 0;
     for (int i = 0; i < kMaxStreams; ++i) {
         StreamEntry* e = g_entries[i];
         if (e && e->active && e->isRender) {
-            t.appFrames    += e->ctrl.appFramesWritten.load(std::memory_order_relaxed);
-            t.devFrames    += e->ctrl.devFramesCommitted.load(std::memory_order_relaxed);
+            uint64_t af = e->ctrl.appFramesWritten.load(std::memory_order_relaxed);
+            uint64_t df = e->ctrl.devFramesCommitted.load(std::memory_order_relaxed);
+            t.appFrames    += af;
+            t.devFrames    += df;
             t.extraWakes   += e->ctrl.extraWakesSent.load(std::memory_order_relaxed);
             t.autoBypasses += e->ctrl.autoBypassEvents.load(std::memory_order_relaxed);
             t.deviceErrors += e->ctrl.deviceErrorEvents.load(std::memory_order_relaxed);
+            if (off + 48 < sizeof(t.streamsSummary)) {
+                int w = snprintf(t.streamsSummary + off, sizeof(t.streamsSummary) - off,
+                                 "%ss%d:%uch@%uHz(app=%llu)",
+                                 idx > 0 ? ";" : "", idx,
+                                 e->ctrl.channels, e->ctrl.sampleRate,
+                                 (unsigned long long)af);
+                if (w > 0) off += (size_t)w;
+            }
+            ++idx;
         }
     }
     LeaveCriticalSection(&g_tableLock);

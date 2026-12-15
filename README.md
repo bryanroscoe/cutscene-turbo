@@ -10,8 +10,8 @@ Designed for single-player JRPGs (*Final Fantasy*, *Persona*, *Dragon Quest*, *O
   - At `1.0×` (turbo OFF): literal passthrough — zero background audio thread, zero swapped event handles, zero COM `AddRef`/`Release` wrapping, zero error swallowing. Sleep/resume, Bluetooth headphones, and audio sink hot-plug recover natively.
   - At `> 1.0×` (turbo ON): stretches audio in-place inside `IAudioRenderClient::ReleaseBuffer`, keeps `GetCurrentPadding` native, uses a padding-driven extra wake (with duplicated event handle & per-period cap) for fixed-period `EVENTCALLBACK` streams (like CRI Atom / FAudio under Proton `winepulse.drv`), and translates `IAudioClock::GetPosition` / `IAudioClock2::GetDevicePosition` monotonically in byte units so pre-rendered video cutscenes stay in lockstep.
 - **Pluggable pitch-preserving DSP (`src/stretcher.h`):**
-  - `sonic` (default, Apache-2.0): ~25 ms latency, <1% CPU, crispest podcast-grade spoken dialogue.
-  - `signalsmith` (MIT): ~80 ms latency, polyphonic phase vocoder for music-heavy FMVs.
+  - `signalsmith` (default, MIT): polyphonic STFT phase vocoder (`presetDefault`, 120 ms / 30 ms, `splitComputation`), cleanest on orchestral game music + voiced dialogue together.
+  - `sonic` (Apache-2.0): ~25 ms latency, <1% CPU, speech-oriented TD-PSOLA (sinusoidal overlap-add).
   - `off`: skips WASAPI hook installation completely.
 - **Gamescope-safe controls & HUD (`src/deck_input.h` + `src/hud.h`):**
   - Single always-mapped layered HUD window with constant `SourceConstantAlpha=255` (swaps between speed pill and all-zero-alpha blank DIB so Gamescope/XWayland never drops `KeyRelease` events).
@@ -21,7 +21,7 @@ Designed for single-player JRPGs (*Final Fantasy*, *Persona*, *Dragon Quest*, *O
 - **F1 / Steam Deck L4:** Toggle turbo ON/OFF
 - **F2 / Steam Deck R4:** Faster (`+0.5×`, up to `4.0×`)
 - **F3 / Steam Deck R5:** Slower (`-0.5×`, down to `1.5×`)
-- **F4 / Steam Deck L5:** Jump directly to `1.5×` cutscene preset ON
+- **F4 / Steam Deck L5:** Toggle audio speed-up ON/OFF live (cyan badge = audio sped up, amber badge = native `1.0×` audio)
 
 ## Installation
 ### Windows (PC)

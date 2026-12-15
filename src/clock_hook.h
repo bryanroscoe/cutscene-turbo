@@ -85,7 +85,7 @@ static bool IsDeniedDllName(const wchar_t* baseLower) {
         L"dxgi", L"d3d9", L"d3d10", L"d3d11", L"d3d12", L"vulkan-1", L"opengl32",
         L"nvapi", L"nvcuda", L"nvngx", L"amdxc", L"ati", L"igc", L"igdum",
         L"gameoverlayrenderer", L"steamclient", L"steam_api", L"tier0_s", L"vstdlib_s",
-        L"crashhandler", L"version.dll", L"winmm.dll", L"audioses", L"mmdevapi",
+        L"crashhandler", L"version.dll", L"dwmapi.dll", L"winmm.dll", L"audioses", L"mmdevapi",
         L"winepulse", L"winealsa", L"winegstreamer", L"reshade", L"specialk",
         L"optiscaler", L"eosovh", L"eossdk", L"discord", L"rtss", L"obs",
         L"graphics-hook", L"fraps", L"mangohud", L"vkbasalt"

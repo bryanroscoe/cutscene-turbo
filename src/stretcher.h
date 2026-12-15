@@ -49,13 +49,10 @@ public:
         }
 
         if (m_mode == AudioDspMode::Signalsmith) {
-            // Balanced low-latency config: 80ms block, 20ms hop, split computation
-            // to keep per-callback CPU smooth inside 10ms WASAPI audio deadlines.
-            int block = (sampleRate * 8) / 100;
-            int interval = (sampleRate * 2) / 100;
-            if (block < 512) block = 512;
-            if (interval < 128) interval = 128;
-            m_signalsmith.configure(channels, block, interval, true);
+            // High-quality polyphonic phase vocoder preset (120ms block, 30ms hop, 4x
+            // Kaiser overlap, splitComputation=true to spread FFT work across callbacks
+            // so 10ms WASAPI deadlines stay smooth even on 12ch surround mixes).
+            m_signalsmith.presetDefault(channels, (float)sampleRate, true);
             m_signalsmith.setTransposeFactor(1.0f);
             m_inPlanar.resize((size_t)channels);
             m_outPlanar.resize((size_t)channels);

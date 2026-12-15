@@ -1,7 +1,7 @@
 #pragma once
 // Edge-triggered keyboard action queue with dropped-KeyRelease recovery.
 // Safe under Steam Deck Gamescope/XWayland and Windows WH_KEYBOARD_LL.
-enum class TurboAction { None, Toggle, Faster, Slower, CutscenePreset };
+enum class TurboAction { None, Toggle, Faster, Slower, ToggleAudio };
 
 struct TurboInput {
     bool held[256] = {};
@@ -24,7 +24,7 @@ struct TurboInput {
 
     void Key(unsigned key, bool down, bool focused,
              unsigned toggleKey, unsigned fasterKey,
-             unsigned slowerKey, unsigned presetKey,
+             unsigned slowerKey, unsigned audioToggleKey,
              unsigned eventMs = 0, unsigned repeatGuardMs = 200) {
         if (key >= 256) return;
         bool rising = false;
@@ -51,7 +51,7 @@ struct TurboInput {
         if (key == toggleKey) Push(TurboAction::Toggle);
         else if (key == fasterKey) Push(TurboAction::Faster);
         else if (key == slowerKey) Push(TurboAction::Slower);
-        else if (key == presetKey) Push(TurboAction::CutscenePreset);
+        else if (key == audioToggleKey) Push(TurboAction::ToggleAudio);
     }
 
     TurboAction Pop() { return read == write ? TurboAction::None : actions[(read++) % 256]; }

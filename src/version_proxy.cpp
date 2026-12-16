@@ -13,7 +13,7 @@
 #include "hud.h"
 
 #ifndef CUTSCENE_TURBO_BUILD
-#define CUTSCENE_TURBO_BUILD "0.3.0-20261214"
+#define CUTSCENE_TURBO_BUILD "0.3.1-20261215"
 #endif
 
 static HINSTANCE g_hModule = NULL;
@@ -351,8 +351,10 @@ static bool IsAntiCheatPresent(void) {
 // ============================================================================
 // Config & Shared State
 // ============================================================================
-static const double g_presets[TurboHud::kNumPresets] = { 1.5, 2.0, 2.5, 3.0, 3.5, 4.0 };
-static int g_presetIdx = 0;         // Default 1.5x (podcast-grade cutscene speed)
+static const double g_presets[TurboHud::kNumPresets] = {
+    1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 2.75, 3.0, 3.25, 3.5, 3.75, 4.0
+};
+static int g_presetIdx = 1;         // Default 1.5x (0.25x steps from 1.25x to 4.0x)
 static bool g_turboEnabled = false;
 static bool g_audioStretchEnabled = true; // Toggled live via F4 / Steam Deck L5
 static unsigned long g_toggleCount = 0;
@@ -414,7 +416,7 @@ static void LoadConfig(void) {
     GetPrivateProfileStringW(L"CutsceneTurbo", L"SpeedMultiplier", L"1.5", buf, 128, iniPath);
     double spd = _wtof(buf);
     for (int i = 0; i < TurboHud::kNumPresets; ++i) {
-        if (fabs(spd - g_presets[i]) < 0.1) { g_presetIdx = i; break; }
+        if (fabs(spd - g_presets[i]) < 0.05) { g_presetIdx = i; break; }
     }
 
     GetPrivateProfileStringW(L"CutsceneTurbo", L"ToggleKey", L"0x70", buf, 128, iniPath);
@@ -489,8 +491,8 @@ static void WriteStatusAtomic(const StatusSnapshot& s) {
     char buf[1024];
     int n = snprintf(buf, sizeof(buf),
         "[CutsceneTurbo]\n"
-        "ActiveSpeed=%.1f\n"
-        "SelectedSpeed=%.1f\n"
+        "ActiveSpeed=%.2f\n"
+        "SelectedSpeed=%.2f\n"
         "Enabled=%d\n"
         "AudioStretchEnabled=%d\n"
         "ToggleCount=%lu\n"

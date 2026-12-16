@@ -538,7 +538,9 @@ int main() {
     TestCriFixedPeriodEventStream(AudioDspMode::Sonic, "sonic", 1.5);
     TestCriFixedPeriodEventStream(AudioDspMode::Sonic, "sonic", 2.0);
     TestCriFixedPeriodEventStream(AudioDspMode::Sonic, "sonic", 4.0);
+    TestCriFixedPeriodEventStream(AudioDspMode::Signalsmith, "signalsmith", 1.25);
     TestCriFixedPeriodEventStream(AudioDspMode::Signalsmith, "signalsmith", 1.5);
+    TestCriFixedPeriodEventStream(AudioDspMode::Signalsmith, "signalsmith", 1.75);
     TestCriFixedPeriodEventStream(AudioDspMode::Signalsmith, "signalsmith", 2.0);
     TestToggleTransitionsZeroDropout(AudioDspMode::Sonic, "sonic");
     TestToggleTransitionsZeroDropout(AudioDspMode::Signalsmith, "signalsmith");

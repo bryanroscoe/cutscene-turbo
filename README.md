@@ -19,8 +19,8 @@ Designed for single-player JRPGs (*Final Fantasy*, *Persona*, *Dragon Quest*, *O
 
 ## Controls (configurable in `cutscene_turbo.ini`)
 - **F1 / Steam Deck L4:** Toggle turbo ON/OFF
-- **F2 / Steam Deck R4:** Faster (`+0.5×`, up to `4.0×`)
-- **F3 / Steam Deck R5:** Slower (`-0.5×`, down to `1.5×`)
+- **F2 / Steam Deck R4:** Faster (`+0.25×`, up to `4.0×`)
+- **F3 / Steam Deck R5:** Slower (`-0.25×`, down to `1.25×`)
 - **F4 / Steam Deck L5:** Toggle audio speed-up ON/OFF live (cyan badge = audio sped up, amber badge = native `1.0×` audio)
 
 ## Installation

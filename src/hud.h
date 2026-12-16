@@ -15,9 +15,9 @@
 
 namespace TurboHud {
 
-static constexpr int kPillW = 104;
+static constexpr int kPillW = 112;
 static constexpr int kPillH = 30;
-static constexpr int kNumPresets = 6;
+static constexpr int kNumPresets = 12;
 
 static HINSTANCE g_hInst = NULL;
 static ULONG_PTR g_gdipToken = 0;
@@ -70,7 +70,12 @@ static HBITMAP RenderSpeedPillBitmap(double speed, bool audioStretchOn) {
     g.DrawPath(&borderPen, &path);
 
     wchar_t label[32];
-    swprintf(label, 32, L"%.1fx", speed);
+    int quarters = (int)(speed * 4.0 + 0.5);
+    if ((quarters % 2) != 0) {
+        swprintf(label, 32, L"%.2fx", speed);
+    } else {
+        swprintf(label, 32, L"%.1fx", speed);
+    }
 
     FontFamily ff(L"Segoe UI");
     FontFamily* useFamily = ff.IsAvailable() ? &ff : (FontFamily*)FontFamily::GenericSansSerif();

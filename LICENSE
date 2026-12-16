@@ -1,0 +1,25 @@
+Copyright (c) 2026 Bryan Roscoe
+All rights reserved.
+
+This repository contains original source code and binaries created by Bryan Roscoe
+("cutscene-turbo"), together with separately licensed third-party libraries under
+`third_party/`.
+
+1. Original Code & Releases (All Rights Reserved)
+   Permission is NOT granted to copy, modify, merge, publish, distribute,
+   sublicense, or sell copies of the original source code or binaries in this
+   repository without prior written permission from the copyright holder, except
+   that individuals may download and run official releases strictly for their
+   own personal, non-commercial use.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+   WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+   IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+2. Third-Party Components
+   The third-party libraries vendored under `third_party/` remain subject to their
+   respective open-source licenses (BSD-2-Clause, Apache-2.0, and MIT). See
+   `THIRD_PARTY.md` and the license files inside `third_party/` for full details.

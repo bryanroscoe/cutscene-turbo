@@ -9,8 +9,9 @@
 
 // Pluggable real-time multi-channel pitch-preserving audio time-stretcher.
 // Two backends:
-//   - AudioDspMode::Sonic       (Apache-2.0, ~25ms latency, <1% CPU, crispest podcast dialogue)
-//   - AudioDspMode::Signalsmith (MIT, ~80ms latency, smooth polyphonic music + dialogue)
+//   - AudioDspMode::Signalsmith (MIT, 80ms/10ms 8x overlap polyphonic phase vocoder,
+//     with automatic active-channel compaction for sparse surround containers like 7.1.4)
+//   - AudioDspMode::Sonic       (Apache-2.0, ~25ms latency, <1% CPU, speech TD-PSOLA)
 //   - AudioDspMode::Off         (audio untouched)
 
 enum class AudioDspMode { Off = 0, Sonic = 1, Signalsmith = 2 };
@@ -37,6 +38,9 @@ public:
         m_speed = 1.0;
         m_inAcc = 0.0;
         m_backlogInFrames = 0.0;
+        m_activeMask = 0;
+        m_activeList.clear();
+        m_signalsmithReady = false;
 
         if (m_mode == AudioDspMode::Sonic) {
             m_sonic = sonicCreateStream(sampleRate, channels);
@@ -49,11 +53,6 @@ public:
         }
 
         if (m_mode == AudioDspMode::Signalsmith) {
-            // High-quality polyphonic phase vocoder preset (120ms block, 30ms hop, 4x
-            // Kaiser overlap, splitComputation=true to spread FFT work across callbacks
-            // so 10ms WASAPI deadlines stay smooth even on 12ch surround mixes).
-            m_signalsmith.presetDefault(channels, (float)sampleRate, true);
-            m_signalsmith.setTransposeFactor(1.0f);
             m_inPlanar.resize((size_t)channels);
             m_outPlanar.resize((size_t)channels);
             for (int c = 0; c < channels; ++c) {
@@ -62,6 +61,14 @@ public:
             }
             m_inPtrs.resize((size_t)channels);
             m_outPtrs.resize((size_t)channels);
+
+            if (channels <= 2) {
+                for (int c = 0; c < channels; ++c) {
+                    m_activeMask |= (1U << c);
+                    m_activeList.push_back(c);
+                }
+                ConfigureSignalsmith(channels);
+            }
             return true;
         }
         return false;
@@ -75,6 +82,9 @@ public:
         m_mode = AudioDspMode::Off;
         m_backlogInFrames = 0.0;
         m_inAcc = 0.0;
+        m_activeMask = 0;
+        m_activeList.clear();
+        m_signalsmithReady = false;
     }
 
     void SetTempo(double speed) {
@@ -96,7 +106,7 @@ public:
                 sonicSetQuality(m_sonic, 1);
                 sonicSetSpeed(m_sonic, (float)m_speed);
             }
-        } else if (m_mode == AudioDspMode::Signalsmith) {
+        } else if (m_mode == AudioDspMode::Signalsmith && m_signalsmithReady) {
             m_signalsmith.reset();
         }
     }
@@ -148,29 +158,62 @@ public:
             if (outFrames > numFrames) outFrames = numFrames;
             m_inAcc -= (double)outFrames;
 
-            for (int c = 0; c < m_channels; ++c) {
-                if ((int)m_inPlanar[(size_t)c].size() < numFrames)
-                    m_inPlanar[(size_t)c].resize((size_t)numFrames);
-                if ((int)m_outPlanar[(size_t)c].size() < outFrames)
-                    m_outPlanar[(size_t)c].resize((size_t)outFrames);
-                m_inPtrs[(size_t)c] = m_inPlanar[(size_t)c].data();
-                m_outPtrs[(size_t)c] = m_outPlanar[(size_t)c].data();
+            // Sparse surround optimization (e.g. 12ch 7.1.4 with only L/R active):
+            // detect newly active channels and only run FFTs on channels carrying signal.
+            if (m_channels > 2 && m_activeList.size() < (size_t)m_channels) {
+                uint32_t newMask = m_activeMask;
+                for (int i = 0; i < numFrames; i += 2) {
+                    const float* row = inInterleaved + (size_t)i * (size_t)m_channels;
+                    for (int c = 0; c < m_channels; ++c) {
+                        if (!(newMask & (1U << c)) && fabsf(row[c]) > 1e-6f) {
+                            newMask |= (1U << c);
+                        }
+                    }
+                }
+                if (newMask != m_activeMask) {
+                    m_activeMask = newMask;
+                    m_activeList.clear();
+                    for (int c = 0; c < m_channels; ++c) {
+                        if (m_activeMask & (1U << c)) m_activeList.push_back(c);
+                    }
+                    ConfigureSignalsmith((int)m_activeList.size());
+                }
+            }
+
+            size_t oldSz = outInterleaved.size();
+            size_t addSz = (size_t)outFrames * (size_t)m_channels;
+            outInterleaved.resize(oldSz + addSz, 0.0f);
+            float* dst = outInterleaved.data() + oldSz;
+
+            int activeN = (int)m_activeList.size();
+            if (activeN == 0 || !m_signalsmithReady) {
+                m_backlogInFrames = 0.0;
+                return outFrames;
+            }
+
+            for (int k = 0; k < activeN; ++k) {
+                if ((int)m_inPlanar[(size_t)k].size() < numFrames)
+                    m_inPlanar[(size_t)k].resize((size_t)numFrames);
+                if ((int)m_outPlanar[(size_t)k].size() < outFrames)
+                    m_outPlanar[(size_t)k].resize((size_t)outFrames);
+                m_inPtrs[(size_t)k] = m_inPlanar[(size_t)k].data();
+                m_outPtrs[(size_t)k] = m_outPlanar[(size_t)k].data();
             }
             for (int i = 0; i < numFrames; ++i) {
                 const float* src = inInterleaved + (size_t)i * (size_t)m_channels;
-                for (int c = 0; c < m_channels; ++c)
-                    m_inPlanar[(size_t)c][(size_t)i] = src[c];
+                for (int k = 0; k < activeN; ++k)
+                    m_inPlanar[(size_t)k][(size_t)i] = src[m_activeList[(size_t)k]];
             }
 
             m_signalsmith.process(m_inPtrs.data(), numFrames, m_outPtrs.data(), outFrames);
 
-            size_t oldSz = outInterleaved.size();
-            outInterleaved.resize(oldSz + (size_t)outFrames * (size_t)m_channels);
-            float* dst = outInterleaved.data() + oldSz;
+            if (activeN < m_channels) {
+                memset(dst, 0, addSz * sizeof(float));
+            }
             for (int i = 0; i < outFrames; ++i) {
                 float* f = dst + (size_t)i * (size_t)m_channels;
-                for (int c = 0; c < m_channels; ++c)
-                    f[c] = m_outPlanar[(size_t)c][(size_t)i];
+                for (int k = 0; k < activeN; ++k)
+                    f[m_activeList[(size_t)k]] = m_outPlanar[(size_t)k][(size_t)i];
             }
             m_backlogInFrames = (double)m_signalsmith.inputLatency() + (double)m_signalsmith.outputLatency() * m_speed;
             return outFrames;
@@ -206,22 +249,28 @@ public:
         }
 
         if (m_mode == AudioDspMode::Signalsmith) {
+            int activeN = (int)m_activeList.size();
+            if (activeN == 0 || !m_signalsmithReady) return 0;
             int lat = m_signalsmith.outputLatency();
             int outFrames = std::min(maxFrames, lat > 0 ? lat : maxFrames);
             if (outFrames <= 0) return 0;
-            for (int c = 0; c < m_channels; ++c) {
-                if ((int)m_outPlanar[(size_t)c].size() < outFrames)
-                    m_outPlanar[(size_t)c].resize((size_t)outFrames);
-                m_outPtrs[(size_t)c] = m_outPlanar[(size_t)c].data();
+            for (int k = 0; k < activeN; ++k) {
+                if ((int)m_outPlanar[(size_t)k].size() < outFrames)
+                    m_outPlanar[(size_t)k].resize((size_t)outFrames);
+                m_outPtrs[(size_t)k] = m_outPlanar[(size_t)k].data();
             }
             m_signalsmith.flush(m_outPtrs.data(), outFrames, (float)m_speed);
             size_t oldSz = outInterleaved.size();
-            outInterleaved.resize(oldSz + (size_t)outFrames * (size_t)m_channels);
+            size_t addSz = (size_t)outFrames * (size_t)m_channels;
+            outInterleaved.resize(oldSz + addSz, 0.0f);
             float* dst = outInterleaved.data() + oldSz;
+            if (activeN < m_channels) {
+                memset(dst, 0, addSz * sizeof(float));
+            }
             for (int i = 0; i < outFrames; ++i) {
                 float* f = dst + (size_t)i * (size_t)m_channels;
-                for (int c = 0; c < m_channels; ++c)
-                    f[c] = m_outPlanar[(size_t)c][(size_t)i];
+                for (int k = 0; k < activeN; ++k)
+                    f[m_activeList[(size_t)k]] = m_outPlanar[(size_t)k][(size_t)i];
             }
             m_backlogInFrames = 0.0;
             return outFrames;
@@ -233,10 +282,26 @@ public:
     // Approximate unread input frames currently buffered inside the DSP engine.
     double EstimatedInputBacklogFrames() const { return m_backlogInFrames; }
     int Channels() const { return m_channels; }
+    int ActiveChannels() const { return m_mode == AudioDspMode::Signalsmith ? (int)m_activeList.size() : m_channels; }
     int SampleRate() const { return m_sampleRate; }
     AudioDspMode Mode() const { return m_mode; }
 
 private:
+    void ConfigureSignalsmith(int activeChannels) {
+        // Tuned specifically for time-compression (1.25x - 4.0x speed-up) on dialogue + music:
+        //   - 80ms block preserves bass/orchestral harmony while cutting consonant pre-echo vs 120ms.
+        //   - 10ms hop (8x output overlap) keeps input analysis overlap at 4x even at 2.0x speed-up
+        //     (vs 2x with 30ms hop), dramatically reducing metallic/tinny phase-vocoder comb-filtering.
+        //   - splitComputation=true spreads FFT work smoothly across callbacks.
+        int block = (m_sampleRate * 8) / 100;
+        int interval = m_sampleRate / 100;
+        if (block < 512) block = 512;
+        if (interval < 128) interval = 128;
+        m_signalsmith.configure(activeChannels, block, interval, true);
+        m_signalsmith.setTransposeFactor(1.0f);
+        m_signalsmithReady = true;
+    }
+
     AudioDspMode m_mode = AudioDspMode::Off;
     int m_sampleRate = 48000;
     int m_channels = 2;
@@ -249,6 +314,9 @@ private:
     std::vector<float> m_pullScratch;
 
     signalsmith::stretch::SignalsmithStretch<float> m_signalsmith;
+    uint32_t m_activeMask = 0;
+    std::vector<int> m_activeList;
+    bool m_signalsmithReady = false;
     std::vector<std::vector<float>> m_inPlanar;
     std::vector<std::vector<float>> m_outPlanar;
     std::vector<float*> m_inPtrs;

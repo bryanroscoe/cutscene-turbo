@@ -103,14 +103,72 @@ static void TestDspBackend(AudioDspMode mode, const char* name) {
         double ratio = (double)totalIn / (double)outFrames;
         double estF0 = EstimateF0(out, ch, sr);
         bool finiteOk = true;
+        double eIn = 0.0, eOut = 0.0;
+        for (int i = totalIn / 4; i < (totalIn * 3) / 4; ++i) {
+            double v = src[(size_t)i * ch];
+            eIn += v * v;
+        }
+        double rmsIn = sqrt(eIn / (double)(totalIn / 2));
+        for (int i = outFrames / 4; i < (outFrames * 3) / 4; ++i) {
+            double v = out[(size_t)i * ch];
+            eOut += v * v;
+        }
+        double rmsOut = sqrt(eOut / (double)(outFrames / 2));
+        double gainRatio = rmsOut / (rmsIn + 1e-12);
         for (float v : out) if (!isfinite(v)) { finiteOk = false; break; }
         assert(finiteOk);
-        printf("  DSP %-11s @ %.1fx: outFrames=%d ratio=%.3fx estF0=%.1fHz cpu=%.2fms (%.2f%% RT)\n",
-               name, spd, outFrames, ratio, estF0, ms, ms / 20.0);
+        printf("  DSP %-11s @ %.1fx: outFrames=%d ratio=%.3fx estF0=%.1fHz gain=%.3f cpu=%.2fms (%.2f%% RT)\n",
+               name, spd, outFrames, ratio, estF0, gainRatio, ms, ms / 20.0);
         assert(fabs(ratio - spd) < 0.12);
         assert(fabs(estF0 - f0) < 6.0);
+        assert(gainRatio > 0.80 && gainRatio < 1.20);
     }
     printf("[PASS] TestDspBackend(%s)\n", name);
+}
+
+// Sparse 12ch surround compaction test (like FFRS 7.1.4 with only L/R active, then Center wakes up)
+static void TestSignalsmithSparseSurround() {
+    const int sr = 48000, ch = 12;
+    AudioStretcher st;
+    assert(st.Init(AudioDspMode::Signalsmith, sr, ch));
+    st.SetTempo(2.0);
+    assert(st.ActiveChannels() == 0);
+
+    // 1) Feed silent 12ch frames -> stays at 0 active channels
+    std::vector<float> buf((size_t)480 * ch, 0.0f), out;
+    st.Process(buf.data(), 480, out);
+    assert(st.ActiveChannels() == 0);
+
+    // 2) Feed stereo L/R only (ch 0, 1) inside 12ch -> compacts to 2 active channels!
+    for (int b = 0; b < 20; ++b) {
+        std::fill(buf.begin(), buf.end(), 0.0f);
+        for (int i = 0; i < 480; ++i) {
+            float v = 0.4f * (float)sin(2 * kPi * 160.0 * (double)(b * 480 + i) / sr);
+            buf[(size_t)i * ch + 0] = v;
+            buf[(size_t)i * ch + 1] = v;
+        }
+        st.Process(buf.data(), 480, out);
+    }
+    assert(st.ActiveChannels() == 2);
+    // Verify inactive channels remain exact 0.0f
+    size_t outFrames = out.size() / ch;
+    for (size_t i = 0; i < outFrames; ++i) {
+        for (int c = 2; c < ch; ++c) assert(out[i * ch + c] == 0.0f);
+    }
+
+    // 3) Wake up Center channel (ch 2) -> expands cleanly to 3 active channels
+    for (int b = 0; b < 10; ++b) {
+        std::fill(buf.begin(), buf.end(), 0.0f);
+        for (int i = 0; i < 480; ++i) {
+            float v = 0.4f * (float)sin(2 * kPi * 160.0 * (double)(b * 480 + i) / sr);
+            buf[(size_t)i * ch + 0] = v;
+            buf[(size_t)i * ch + 1] = v;
+            buf[(size_t)i * ch + 2] = v;
+        }
+        st.Process(buf.data(), 480, out);
+    }
+    assert(st.ActiveChannels() == 3);
+    printf("[PASS] TestSignalsmithSparseSurround (0 -> 2 -> 3 active channels in 12ch)\n");
 }
 
 // H2 regression test: hot float mixes (>1.0) into Sonic must NEVER wrap int16 into loud clicks!
@@ -533,6 +591,7 @@ int main() {
     TestInputQueue();
     TestDspBackend(AudioDspMode::Sonic, "sonic");
     TestDspBackend(AudioDspMode::Signalsmith, "signalsmith");
+    TestSignalsmithSparseSurround();
     TestSonicHotFloatNoWrap();
     TestNullPassthrough1x();
     TestCriFixedPeriodEventStream(AudioDspMode::Sonic, "sonic", 1.5);

@@ -13,7 +13,7 @@
 #include "hud.h"
 
 #ifndef CUTSCENE_TURBO_BUILD
-#define CUTSCENE_TURBO_BUILD "0.3.1-20261215"
+#define CUTSCENE_TURBO_BUILD "0.3.2-20261215"
 #endif
 
 static HINSTANCE g_hModule = NULL;

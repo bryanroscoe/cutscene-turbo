@@ -41,7 +41,7 @@ public:
         primed_ = false;
         mixStart_ = mixEnd_ = 0;
         polarity_ = 1;
-        compensation_ = 0;
+        powerStart_ = powerEnd_ = 0;
         steady_ = 0;
         std::fill(previous_.begin(), previous_.end(), 0.f);
     }
@@ -51,6 +51,7 @@ public:
     void Render(const std::vector<int>& active, const float* history, int stride,
                 double position, double speed, bool caughtUp) {
         mixStart_ = mixEnd_;
+        powerStart_ = powerEnd_;
         const bool changing = layout_.size() != active.size();
         if (changing && mixStart_ == 0) {
             Reset();
@@ -95,7 +96,10 @@ public:
         }
         if (mixStart_ == 0) polarity_ = cross < 0 ? -1.f : 1.f;
         const float similarity = 2.f * cross * polarity_ / (energy + 1e-18f);
-        compensation_ = std::clamp(1.f - similarity, 0.f, 1.f);
+        // Changing the gain abruptly partway through a multi-hop fade can
+        // click. Start each hop at the previous hop's exact endpoint.
+        powerEnd_ = std::clamp(1.f - similarity, 0.f, 1.f);
+        if (mixStart_ == 0 || mixStart_ == 1) powerStart_ = powerEnd_;
     }
 
     float Blend(float waveform, int c, int phase, float fade) const {
@@ -104,7 +108,8 @@ public:
         if (mix == 0) return waveform;
         const float tonal = polarity_ * chunk_.data[index_[c] * chunk_.channelStride + phase];
         if (mix == 1) return tonal;
-        const float power = 1.f - 2.f * compensation_ * mix * (1.f - mix);
+        const float compensation = powerStart_ + (powerEnd_ - powerStart_) * fade;
+        const float power = 1.f - 2.f * compensation * mix * (1.f - mix);
         return (waveform + (tonal - waveform) * mix) / std::sqrt(power);
     }
 
@@ -132,7 +137,7 @@ private:
 
     bool primed_ = false;
     int rate_ = 0, hop_ = 0, steady_ = 0;
-    float polarity_ = 1, compensation_ = 0;
+    float polarity_ = 1, powerStart_ = 0, powerEnd_ = 0;
     float mixStart_ = 0, mixEnd_ = 0;
     std::unique_ptr<Bungee::Stretcher<Bungee::Basic>> engine_;
     Bungee::OutputChunk chunk_{};

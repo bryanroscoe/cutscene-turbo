@@ -13,7 +13,7 @@
 #include "hud.h"
 
 #ifndef CUTSCENE_TURBO_BUILD
-#define CUTSCENE_TURBO_BUILD "0.4.0-20261216"
+#define CUTSCENE_TURBO_BUILD "0.5.0-20261217"
 #endif
 
 static HINSTANCE g_hModule = NULL;
@@ -447,6 +447,7 @@ static void LoadConfig(void) {
     if (_wcsicmp(buf, L"off") == 0 || _wcsicmp(buf, L"none") == 0) g_audioMode = AudioDspMode::Off;
     else if (_wcsicmp(buf, L"sonic") == 0 || _wcsicmp(buf, L"speech") == 0) g_audioMode = AudioDspMode::Sonic;
     else if (_wcsicmp(buf, L"signalsmith") == 0) g_audioMode = AudioDspMode::Signalsmith;
+    else if (_wcsicmp(buf, L"maximum") == 0) g_audioMode = AudioDspMode::Maximum;
     else g_audioMode = AudioDspMode::Bungee;
     if (g_audioMode == AudioDspMode::Off) g_audioStretchEnabled = false;
 }
@@ -472,6 +473,7 @@ static HWND FindGameWindow(void) {
 }
 
 static const char* AudioModeName(AudioDspMode m) {
+    if (m == AudioDspMode::Maximum) return "maximum";
     if (m == AudioDspMode::Bungee) return "bungee";
     if (m == AudioDspMode::Sonic) return "sonic";
     if (m == AudioDspMode::Signalsmith) return "signalsmith";

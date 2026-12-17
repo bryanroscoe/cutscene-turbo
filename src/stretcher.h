@@ -5,22 +5,15 @@
 #include <memory>
 #include <vector>
 #include <algorithm>
+#include "maximum.h"
 #include "sonic.h"
 #include "signalsmith-stretch.h"
 #include "bungee/Stream.h"
 
 // Pluggable real-time multi-channel pitch-preserving audio time-stretcher.
-// Three DSP backends (+ Off):
-//   - AudioDspMode::Bungee      (MPL-2.0, default: 4096-pt PFFFT partial-tracking +
-//     transient partial suppression + joint stereo phase; ~0.4% RT CPU, +11 dB cleaner
-//     bass/orchestral harmonics and half the high-mid coloration vs single-window PV)
-//   - AudioDspMode::Signalsmith (MIT, 80ms/20ms 4x overlap polyphonic phase vocoder)
-//   - AudioDspMode::Sonic       (Apache-2.0, ~25ms latency, <1% CPU, speech TD-PSOLA)
-//   - AudioDspMode::Off         (audio untouched)
-// Both Bungee and Signalsmith automatically compact sparse surround containers
-// (e.g. 12ch 7.1.4 with only L/R active) so silent channels cost 0% CPU.
-
-enum class AudioDspMode { Off = 0, Sonic = 1, Signalsmith = 2, Bungee = 3 };
+// Maximum uses linked waveform overlap-add. Bungee (default) and Signalsmith
+// use spectral processing. All three skip inactive surround channels.
+enum class AudioDspMode { Off = 0, Sonic = 1, Signalsmith = 2, Bungee = 3, Maximum = 4 };
 
 class AudioStretcher {
 public:
@@ -49,6 +42,15 @@ public:
         m_activeList.clear();
         m_signalsmithReady = false;
         m_bungeeReady = false;
+
+        if (m_mode == AudioDspMode::Maximum) {
+            m_maximum.Init(sampleRate, channels);
+            m_activeList.reserve(channels);
+            if (channels <= 2) {
+                for (int c = 0; c < channels; ++c) m_activeList.push_back(c);
+            }
+            return true;
+        }
 
         if (m_mode == AudioDspMode::Sonic) {
             m_sonic = sonicCreateStream(sampleRate, channels);
@@ -112,7 +114,13 @@ public:
     void Reset() {
         m_inAcc = 0.0;
         m_backlogInFrames = 0.0;
-        if (m_mode == AudioDspMode::Sonic && m_sonic) {
+        if (m_mode == AudioDspMode::Maximum) {
+            m_maximum.Reset();
+            if (m_channels > 2) {
+                m_activeList.clear();
+                m_activeMask = 0;
+            }
+        } else if (m_mode == AudioDspMode::Sonic && m_sonic) {
             sonicDestroyStream(m_sonic);
             m_sonic = sonicCreateStream(m_sampleRate, m_channels);
             if (m_sonic) {
@@ -130,6 +138,13 @@ public:
     // frames into `outInterleaved`. Returns number of output frames appended.
     int Process(const float* inInterleaved, int numFrames, std::vector<float>& outInterleaved) {
         if (numFrames <= 0 || !inInterleaved) return 0;
+
+        if (m_mode == AudioDspMode::Maximum) {
+            DetectActiveChannels(inInterleaved, numFrames);
+            int n = m_maximum.Process(inInterleaved, numFrames, m_speed, m_activeList, outInterleaved);
+            m_backlogInFrames = m_maximum.Backlog();
+            return n;
+        }
 
         if (m_mode == AudioDspMode::Sonic) {
             if (!m_sonic) return 0;
@@ -284,6 +299,12 @@ public:
     int Flush(std::vector<float>& outInterleaved, int maxFrames) {
         if (maxFrames <= 0) return 0;
 
+        if (m_mode == AudioDspMode::Maximum) {
+            int n = m_maximum.Flush(outInterleaved, maxFrames, m_speed, m_activeList);
+            m_backlogInFrames = m_maximum.Backlog();
+            return n;
+        }
+
         if (m_mode == AudioDspMode::Sonic) {
             if (!m_sonic) return 0;
             sonicFlushStream(m_sonic);
@@ -368,7 +389,7 @@ public:
     double EstimatedInputBacklogFrames() const { return m_backlogInFrames; }
     int Channels() const { return m_channels; }
     int ActiveChannels() const {
-        return (m_mode == AudioDspMode::Signalsmith || m_mode == AudioDspMode::Bungee)
+        return (m_mode == AudioDspMode::Maximum || m_mode == AudioDspMode::Signalsmith || m_mode == AudioDspMode::Bungee)
             ? (int)m_activeList.size()
             : m_channels;
     }
@@ -379,7 +400,7 @@ private:
     void DetectActiveChannels(const float* inInterleaved, int numFrames) {
         if (m_channels > 2 && m_activeList.size() < (size_t)m_channels) {
             uint32_t newMask = m_activeMask;
-            for (int i = 0; i < numFrames; i += 2) {
+            for (int i = 0; i < numFrames; i += (m_mode == AudioDspMode::Maximum ? 1 : 2)) {
                 const float* row = inInterleaved + (size_t)i * (size_t)m_channels;
                 for (int c = 0; c < m_channels; ++c) {
                     if (!(newMask & (1U << c)) && fabsf(row[c]) > 1e-6f) {
@@ -394,7 +415,7 @@ private:
                     if (m_activeMask & (1U << c)) m_activeList.push_back(c);
                 }
                 if (m_mode == AudioDspMode::Bungee) ConfigureBungee((int)m_activeList.size());
-                else ConfigureSignalsmith((int)m_activeList.size());
+                else if (m_mode == AudioDspMode::Signalsmith) ConfigureSignalsmith((int)m_activeList.size());
             }
         }
     }
@@ -429,6 +450,7 @@ private:
     double m_inAcc = 0.0;
     double m_backlogInFrames = 0.0;
 
+    MaximumStretcher m_maximum;
     sonicStream m_sonic = nullptr;
     std::vector<float> m_sonicInScratch;
     std::vector<float> m_pullScratch;

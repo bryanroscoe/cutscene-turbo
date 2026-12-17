@@ -2,7 +2,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 ZIG="${ZIG:-zig}"
-BUILD_TAG="${CUTSCENE_TURBO_BUILD:-0.4.0-20261216}"
+BUILD_TAG="${CUTSCENE_TURBO_BUILD:-0.5.0-20261217}"
 
 echo "Using zig $("$ZIG" version)"
 

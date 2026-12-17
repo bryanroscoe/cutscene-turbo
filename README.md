@@ -12,7 +12,8 @@ Designed for single-player JRPGs and story-heavy games (*Final Fantasy*, *Person
   - At `1.0×` (or when audio speed-up is toggled OFF): literal bit-exact passthrough — zero background audio thread, zero swapped event handles, zero error swallowing. Sleep/resume, Bluetooth headphones, and audio sink hot-plug recover natively.
   - At `> 1.0×`: stretches audio in-place inside `IAudioRenderClient::ReleaseBuffer`, leaves `GetCurrentPadding` native, uses a QPC-timed padding-driven extra wake for fixed-period `EVENTCALLBACK` streams (like CRI Atom / FAudio under Proton `winepulse.drv`), and translates `IAudioClock::GetPosition` / `IAudioClock2::GetDevicePosition` monotonically so pre-rendered video cutscenes stay in lockstep.
 - **Pluggable pitch-preserving DSP ([src/stretcher.h](src/stretcher.h)):**
-  - `signalsmith` (default, MIT): `80 ms / 10 ms` (`8×` overlap) polyphonic STFT phase vocoder tuned for time-compression (`1.25×–4.0×`) with automatic sparse-channel compaction (skips silent surround channels in 7.1.4 containers for ~6× lower CPU).
+  - `bungee` (default, MPL-2.0): 4096-point PFFFT SIMD partial-tracking + transient partial suppression + joint stereo phase vocoder with automatic sparse-channel compaction (skips silent surround channels in 7.1.4 containers; ~0.4% RT CPU, warm bass/orchestral harmonics and minimal high-mid metallic coloration).
+  - `signalsmith` (MIT): `80 ms / 20 ms` (`4×` overlap) polyphonic STFT phase vocoder with sparse-channel compaction.
   - `sonic` (Apache-2.0): ~25 ms latency speech TD-PSOLA with sinusoidal overlap-add.
   - `off`: skips WASAPI hook installation completely.
 - **Gamescope-safe HUD & input ([src/deck_input.h](src/deck_input.h) + [src/hud.h](src/hud.h)):**
@@ -58,10 +59,16 @@ Download the latest release from the [Releases](https://github.com/bryanroscoe/c
 
 ## Building & Testing from Source
 ```bash
-# Run native C++ unit & mock-winepulse simulator tests (19 tests)
-c++ -O2 -Wall -Wextra -std=c++17 -DSONIC_USE_SIN \
+# Run native C++ unit & mock-winepulse simulator tests (27 tests)
+cc -O2 -DSONIC_USE_SIN -Ithird_party/sonic -c third_party/sonic/sonic.c -o /tmp/ct_sonic.o
+cc -O2 -ffast-math -fno-finite-math-only -Ithird_party/bungee/pffft -c third_party/bungee/pffft/pffft.c -o /tmp/ct_pffft.o
+cc -O2 -ffast-math -fno-finite-math-only -Ithird_party/bungee/pffft -c third_party/bungee/pffft/fftpack.c -o /tmp/ct_fftpack.o
+c++ -O2 -Wall -Wextra -std=c++20 -fwrapv \
+  -DBUNGEE_VISIBILITY= -DBUNGEE_SELF_TEST=0 -DBUNGEE_VERSION='"test"' -DEIGEN_DONT_PARALLELIZE=1 \
   -Isrc -Ithird_party/sonic -Ithird_party/signalsmith-stretch \
-  tests/test_suite.cpp third_party/sonic/sonic.c -o /tmp/cutscene-turbo-tests -lm \
+  -Ithird_party/bungee -Ithird_party/bungee/eigen -Ithird_party/bungee/pffft \
+  tests/test_suite.cpp third_party/bungee/src/*.cpp \
+  /tmp/ct_sonic.o /tmp/ct_pffft.o /tmp/ct_fftpack.o -o /tmp/cutscene-turbo-tests -lm \
   && /tmp/cutscene-turbo-tests
 
 # Cross-compile Windows x64 version.dll + dwmapi.dll with Zig 0.15.2
@@ -70,4 +77,4 @@ c++ -O2 -Wall -Wextra -std=c++17 -DSONIC_USE_SIN \
 
 ## License
 - Original `cutscene-turbo` code and releases: **All Rights Reserved** — see [LICENSE](LICENSE).
-- Vendored third-party libraries under `third_party/` remain under their respective permissive licenses (BSD-2-Clause, Apache-2.0, MIT) — see [THIRD_PARTY.md](THIRD_PARTY.md).
+- Vendored third-party libraries under `third_party/` remain under their respective open-source licenses (BSD-2-Clause, BSD-like/FFTPACKv5, Apache-2.0, MIT, and MPL-2.0) — see [THIRD_PARTY.md](THIRD_PARTY.md).

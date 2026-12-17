@@ -36,7 +36,7 @@ static INIT_ONCE g_tableOnce = INIT_ONCE_STATIC_INIT;
 static CRITICAL_SECTION g_tableLock;
 static SRWLOCK g_installLock = SRWLOCK_INIT;
 static StreamEntry* g_entries[kMaxStreams] = {};
-static std::atomic<AudioDspMode> g_dspMode{AudioDspMode::Signalsmith};
+static std::atomic<AudioDspMode> g_dspMode{AudioDspMode::Bungee};
 static std::atomic<bool> g_audioStretchEnabled{true};
 static std::atomic<bool> g_hooksInstalled{false};
 static std::atomic<int> g_renderStreamCount{0};

@@ -13,7 +13,7 @@
 #include "hud.h"
 
 #ifndef CUTSCENE_TURBO_BUILD
-#define CUTSCENE_TURBO_BUILD "0.3.2-20261215"
+#define CUTSCENE_TURBO_BUILD "0.4.0-20261216"
 #endif
 
 static HINSTANCE g_hModule = NULL;
@@ -364,7 +364,7 @@ static unsigned g_slowerKey = VK_F3;
 static unsigned g_audioToggleKey = VK_F4;
 static bool g_showHud = true;
 static bool g_scaleTickCount32 = false;
-static AudioDspMode g_audioMode = AudioDspMode::Signalsmith;
+static AudioDspMode g_audioMode = AudioDspMode::Bungee;
 
 static CRITICAL_SECTION g_stateLock;
 static bool g_stateLockInit = false;
@@ -443,10 +443,11 @@ static void LoadConfig(void) {
     g_scaleTickCount32 = (GetPrivateProfileIntW(L"CutsceneTurbo", L"ScaleTickCount32", 0, iniPath) != 0);
     g_audioStretchEnabled = (GetPrivateProfileIntW(L"CutsceneTurbo", L"AudioStretchEnabled", 1, iniPath) != 0);
 
-    GetPrivateProfileStringW(L"CutsceneTurbo", L"AudioStretchMode", L"signalsmith", buf, 128, iniPath);
+    GetPrivateProfileStringW(L"CutsceneTurbo", L"AudioStretchMode", L"bungee", buf, 128, iniPath);
     if (_wcsicmp(buf, L"off") == 0 || _wcsicmp(buf, L"none") == 0) g_audioMode = AudioDspMode::Off;
     else if (_wcsicmp(buf, L"sonic") == 0 || _wcsicmp(buf, L"speech") == 0) g_audioMode = AudioDspMode::Sonic;
-    else g_audioMode = AudioDspMode::Signalsmith;
+    else if (_wcsicmp(buf, L"signalsmith") == 0) g_audioMode = AudioDspMode::Signalsmith;
+    else g_audioMode = AudioDspMode::Bungee;
     if (g_audioMode == AudioDspMode::Off) g_audioStretchEnabled = false;
 }
 
@@ -471,6 +472,7 @@ static HWND FindGameWindow(void) {
 }
 
 static const char* AudioModeName(AudioDspMode m) {
+    if (m == AudioDspMode::Bungee) return "bungee";
     if (m == AudioDspMode::Sonic) return "sonic";
     if (m == AudioDspMode::Signalsmith) return "signalsmith";
     return "off";

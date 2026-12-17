@@ -127,10 +127,10 @@ static void TestDspBackend(AudioDspMode mode, const char* name) {
 }
 
 // Sparse 12ch surround compaction test (like FFRS 7.1.4 with only L/R active, then Center wakes up)
-static void TestSignalsmithSparseSurround() {
+static void TestSparseSurround(AudioDspMode mode, const char* name) {
     const int sr = 48000, ch = 12;
     AudioStretcher st;
-    assert(st.Init(AudioDspMode::Signalsmith, sr, ch));
+    assert(st.Init(mode, sr, ch));
     st.SetTempo(2.0);
     assert(st.ActiveChannels() == 0);
 
@@ -168,7 +168,7 @@ static void TestSignalsmithSparseSurround() {
         st.Process(buf.data(), 480, out);
     }
     assert(st.ActiveChannels() == 3);
-    printf("[PASS] TestSignalsmithSparseSurround (0 -> 2 -> 3 active channels in 12ch)\n");
+    printf("[PASS] TestSparseSurround(%s) (0 -> 2 -> 3 active channels in 12ch)\n", name);
 }
 
 // H2 regression test: hot float mixes (>1.0) into Sonic must NEVER wrap int16 into loud clicks!
@@ -327,10 +327,15 @@ static void TestCriFixedPeriodEventStream(AudioDspMode mode, const char* name, d
 
     uint64_t appStart = ctrl.appFramesWritten.load();
     uint64_t devStart = ctrl.devFramesCommitted.load();
+    uint64_t appSteady = 0, devSteady = 0;
     uint32_t urStart = dev.underruns;
 
     // Run 150 ticks (1.5 real seconds) at target speed!
     for (int tick = 0; tick < 150; ++tick) {
+        if (tick == 25) {
+            appSteady = ctrl.appFramesWritten.load();
+            devSteady = ctrl.devFramesCommitted.load();
+        }
         dev.Tick10ms();
         nowUs += 10000;
         int guard = 0;
@@ -355,12 +360,14 @@ static void TestCriFixedPeriodEventStream(AudioDspMode mode, const char* name, d
     uint64_t appFrames = ctrl.appFramesWritten.load() - appStart;
     uint64_t devFrames = ctrl.devFramesCommitted.load() - devStart;
     double ratio = (double)appFrames / (double)devFrames;
-    printf("  CRI 12ch (%-11s) @ %.1fx: app=%llu dev=%llu ratio=%.3fx wakes=%u underruns=%u\n",
+    double steadyRatio = (double)(ctrl.appFramesWritten.load() - appSteady)
+                       / (double)(ctrl.devFramesCommitted.load() - devSteady);
+    printf("  CRI 12ch (%-11s) @ %.2fx: app=%llu dev=%llu total=%.3fx steady=%.3fx wakes=%u underruns=%u\n",
            name, speed, (unsigned long long)appFrames, (unsigned long long)devFrames,
-           ratio, ctrl.extraWakesSent.load(), dev.underruns - urStart);
+           ratio, steadyRatio, ctrl.extraWakesSent.load(), dev.underruns - urStart);
     assert(dev.underruns - urStart == 0);
-    assert(fabs(ratio - speed) < 0.16);
-    printf("[PASS] TestCriFixedPeriodEventStream(%s, %.1fx)\n", name, speed);
+    assert(fabs(steadyRatio - speed) < 0.08);
+    printf("[PASS] TestCriFixedPeriodEventStream(%s, %.2fx)\n", name, speed);
 }
 
 // M2 regression test: toggle 1.0x -> 1.5x -> 2.0x -> 1.0x has 0 underruns and NO >15ms silence gap!
@@ -589,11 +596,18 @@ static void TestClockTranslation() {
 
 int main() {
     TestInputQueue();
+    TestDspBackend(AudioDspMode::Bungee, "bungee");
     TestDspBackend(AudioDspMode::Sonic, "sonic");
     TestDspBackend(AudioDspMode::Signalsmith, "signalsmith");
-    TestSignalsmithSparseSurround();
+    TestSparseSurround(AudioDspMode::Bungee, "bungee");
+    TestSparseSurround(AudioDspMode::Signalsmith, "signalsmith");
     TestSonicHotFloatNoWrap();
     TestNullPassthrough1x();
+    TestCriFixedPeriodEventStream(AudioDspMode::Bungee, "bungee", 1.25);
+    TestCriFixedPeriodEventStream(AudioDspMode::Bungee, "bungee", 1.5);
+    TestCriFixedPeriodEventStream(AudioDspMode::Bungee, "bungee", 1.75);
+    TestCriFixedPeriodEventStream(AudioDspMode::Bungee, "bungee", 2.0);
+    TestCriFixedPeriodEventStream(AudioDspMode::Bungee, "bungee", 4.0);
     TestCriFixedPeriodEventStream(AudioDspMode::Sonic, "sonic", 1.5);
     TestCriFixedPeriodEventStream(AudioDspMode::Sonic, "sonic", 2.0);
     TestCriFixedPeriodEventStream(AudioDspMode::Sonic, "sonic", 4.0);
@@ -601,6 +615,7 @@ int main() {
     TestCriFixedPeriodEventStream(AudioDspMode::Signalsmith, "signalsmith", 1.5);
     TestCriFixedPeriodEventStream(AudioDspMode::Signalsmith, "signalsmith", 1.75);
     TestCriFixedPeriodEventStream(AudioDspMode::Signalsmith, "signalsmith", 2.0);
+    TestToggleTransitionsZeroDropout(AudioDspMode::Bungee, "bungee");
     TestToggleTransitionsZeroDropout(AudioDspMode::Sonic, "sonic");
     TestToggleTransitionsZeroDropout(AudioDspMode::Signalsmith, "signalsmith");
     TestCenterChannelClearsSilentFlag();

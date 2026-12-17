@@ -19,3 +19,18 @@
    - License: MIT
    - Repository: https://github.com/Signalsmith-Audio/linear
    - Pinned commit: `7bb1c8f36794d6980080ce817c91f8da8fe56a66`
+
+5. **Bungee** (`third_party/bungee/`)
+   - License: MPL-2.0 (weak file-level copyleft; see `third_party/bungee/LICENSE`)
+   - Repository: https://github.com/bungee-audio-stretch/bungee
+   - Pinned commit: `f52feafedd8e7423982daba1a9a48f7ddfd76f85`
+
+6. **PFFFT** (`third_party/bungee/pffft/`)
+   - License: BSD-like / FFTPACKv5 (see license header in `third_party/bungee/pffft/pffft.h`)
+   - Repository: https://github.com/bungee-audio-stretch/pffft
+   - Pinned commit: `02fe7715a5bf8bfd914681c53429600f94e0f536`
+
+7. **Eigen (`Eigen/Core` subset)** (`third_party/bungee/eigen/`)
+   - License: MPL-2.0 (see `third_party/bungee/eigen/COPYING.MPL2`)
+   - Repository: https://github.com/eigenteam/eigen-git-mirror
+   - Pinned commit: `c29c800126982c561e8d0b9255dc65474cd98de3`

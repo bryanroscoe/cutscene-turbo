@@ -1,3 +1,6 @@
+#ifdef NDEBUG
+#error "The test suite requires assertions. Compile test_suite.cpp without -DNDEBUG."
+#endif
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
@@ -127,10 +130,10 @@ static void TestDspBackend(AudioDspMode mode, const char* name) {
 }
 
 // Sparse 12ch surround compaction test (like FFRS 7.1.4 with only L/R active, then Center wakes up)
-static void TestSignalsmithSparseSurround() {
+static void TestSparseSurround(AudioDspMode mode, const char* name) {
     const int sr = 48000, ch = 12;
     AudioStretcher st;
-    assert(st.Init(AudioDspMode::Signalsmith, sr, ch));
+    assert(st.Init(mode, sr, ch));
     st.SetTempo(2.0);
     assert(st.ActiveChannels() == 0);
 
@@ -168,7 +171,7 @@ static void TestSignalsmithSparseSurround() {
         st.Process(buf.data(), 480, out);
     }
     assert(st.ActiveChannels() == 3);
-    printf("[PASS] TestSignalsmithSparseSurround (0 -> 2 -> 3 active channels in 12ch)\n");
+    printf("[PASS] TestSparseSurround(%s) (0 -> 2 -> 3 active channels in 12ch)\n", name);
 }
 
 // H2 regression test: hot float mixes (>1.0) into Sonic must NEVER wrap int16 into loud clicks!
@@ -327,10 +330,15 @@ static void TestCriFixedPeriodEventStream(AudioDspMode mode, const char* name, d
 
     uint64_t appStart = ctrl.appFramesWritten.load();
     uint64_t devStart = ctrl.devFramesCommitted.load();
+    uint64_t appSteady = 0, devSteady = 0;
     uint32_t urStart = dev.underruns;
 
     // Run 150 ticks (1.5 real seconds) at target speed!
     for (int tick = 0; tick < 150; ++tick) {
+        if (tick == 25) {
+            appSteady = ctrl.appFramesWritten.load();
+            devSteady = ctrl.devFramesCommitted.load();
+        }
         dev.Tick10ms();
         nowUs += 10000;
         int guard = 0;
@@ -355,12 +363,14 @@ static void TestCriFixedPeriodEventStream(AudioDspMode mode, const char* name, d
     uint64_t appFrames = ctrl.appFramesWritten.load() - appStart;
     uint64_t devFrames = ctrl.devFramesCommitted.load() - devStart;
     double ratio = (double)appFrames / (double)devFrames;
-    printf("  CRI 12ch (%-11s) @ %.1fx: app=%llu dev=%llu ratio=%.3fx wakes=%u underruns=%u\n",
+    double steadyRatio = (double)(ctrl.appFramesWritten.load() - appSteady)
+                       / (double)(ctrl.devFramesCommitted.load() - devSteady);
+    printf("  CRI 12ch (%-11s) @ %.2fx: app=%llu dev=%llu total=%.3fx steady=%.3fx wakes=%u underruns=%u\n",
            name, speed, (unsigned long long)appFrames, (unsigned long long)devFrames,
-           ratio, ctrl.extraWakesSent.load(), dev.underruns - urStart);
+           ratio, steadyRatio, ctrl.extraWakesSent.load(), dev.underruns - urStart);
     assert(dev.underruns - urStart == 0);
-    assert(fabs(ratio - speed) < 0.16);
-    printf("[PASS] TestCriFixedPeriodEventStream(%s, %.1fx)\n", name, speed);
+    assert(fabs(steadyRatio - speed) < 0.08);
+    printf("[PASS] TestCriFixedPeriodEventStream(%s, %.2fx)\n", name, speed);
 }
 
 // M2 regression test: toggle 1.0x -> 1.5x -> 2.0x -> 1.0x has 0 underruns and NO >15ms silence gap!
@@ -587,13 +597,133 @@ static void TestClockTranslation() {
     printf("[PASS] TestClockTranslation (monotonic byte units + QPC + Reset)\n");
 }
 
+// A single output clock must survive tiny buffers, wraparound and live speed
+// changes. The right channel is inverted to catch independent splice choices.
+static void TestMaximumStreaming() {
+    for (int sr : {8000, 44100, 48000, 96000, 192000}) {
+        AudioStretcher st;
+        assert(st.Init(AudioDspMode::Maximum, sr, 2));
+        std::vector<float> out, in(5003 * 2);
+        double requested = 0;
+        int pos = 0;
+        for (double speed : {1.75, 4.0, 1.25, 2.75, 1.5}) {
+            st.SetTempo(speed);
+            for (int n : {1, 2, 3, 479, 997, 5003, 137, 480, 1, 2057}) {
+                for (int i = 0; i < n; ++i, ++pos) {
+                    in[2*i] = .35f * (float)sin(2*kPi * (145 + 33*sin(5.0*pos/sr)) * pos/sr);
+                    in[2*i+1] = -in[2*i];
+                }
+                const size_t old = out.size();
+                int got = st.Process(in.data(), n, out);
+                requested += n / speed;
+                assert(got >= 0 && out.size() == old + 2 * (size_t)got);
+                assert(fabs(out.size()/2.0 - requested) < 1.000001);
+                assert(st.EstimatedInputBacklogFrames() >= 0 && st.EstimatedInputBacklogFrames() < sr * .26);
+            }
+        }
+        const size_t old = out.size();
+        int flushed = st.Flush(out, 477);
+        assert(flushed > 0 && flushed <= 477 && out.size() == old + 2 * (size_t)flushed);
+        for (size_t i = 0; i < out.size(); i += 2) {
+            assert(std::isfinite(out[i]) && fabs(out[i]) <= .8f);
+            assert(fabs(out[i] + out[i+1]) < 1e-5);
+        }
+        st.Reset();
+        out.clear();
+        std::fill(in.begin(), in.end(), 0.f);
+        st.Process(in.data(), 5003, out);
+        for (float v : out) assert(v == 0.f);
+    }
+    printf("[PASS] TestMaximumStreaming\n");
+}
+
+// The waveform path alone detunes sustained polyphonic material. Measure
+// energy in the original chord frequencies after the spectral path takes over.
+static void TestMaximumChord() {
+    constexpr int sr = 48000;
+    constexpr int notes[] = {83, 124, 165, 197, 247};
+    AudioStretcher st;
+    assert(st.Init(AudioDspMode::Maximum, sr, 1));
+    st.SetTempo(1.75);
+    std::vector<float> in(sr * 3), out;
+    for (size_t i = 0; i < in.size(); ++i)
+        for (int f : notes) in[i] += .1f * (float)sin(2*kPi*f*i/sr);
+    st.Process(in.data(), (int)in.size(), out);
+    assert(out.size() > sr + sr/2);
+    double energy = 0, harmonic = 0;
+    for (int i = 0; i < sr; ++i) energy += std::pow(out[i+sr/2], 2);
+    for (int f : notes) {
+        double a = 0, b = 0;
+        for (int i = 0; i < sr; ++i) {
+            a += out[i+sr/2] * sin(2*kPi*f*i/sr);
+            b += out[i+sr/2] * cos(2*kPi*f*i/sr);
+        }
+        harmonic += 2*(a*a+b*b)/sr;
+    }
+    printf("  Sustained chord: %.2f%% in original notes\n", 100*harmonic/energy);
+    assert(energy > sr*.01 && harmonic > .90*energy);
+    printf("[PASS] TestMaximumChord\n");
+}
+
+static void TestMaximumSurroundTransition() {
+    constexpr int ch = 12;
+    AudioStretcher st;
+    assert(st.Init(AudioDspMode::Maximum, 48000, ch));
+    st.SetTempo(1.75);
+    std::vector<float> in(480 * ch), out;
+    // Start on the rear pair. Waking a lower numbered channel changes the
+    // compact layout during a sustained note. No reset or channel exchange.
+    for (int block = 0; block < 160; ++block) {
+        for (int i = 0; i < 480; ++i) {
+            float v = .4f * (float)sin(2*kPi*200*(block*480+i)/48000);
+            in[ch*i+8] = v;
+            in[ch*i+9] = .5f*v;
+            if (block == 80 && i == 1) in[ch*i+2] = .2f;
+            else in[ch*i+2] = block > 80 ? .1f * (float)cos(2*kPi*315*(block*480+i)/48000) : 0;
+        }
+        st.Process(in.data(), 480, out);
+        assert(st.ActiveChannels() == (block < 80 ? 2 : 3));
+    }
+    double center = 0;
+    for (size_t i = 0; i < out.size(); i += ch) {
+        assert(fabs(out[i+8] - 2*out[i+9]) < 1e-5);
+        assert(out[i+0] == 0 && out[i+10] == 0);
+        center += out[i+2]*out[i+2];
+    }
+    assert(center > 1);
+    // The 200 Hz waveform used to lose over 5 dB in the first crossfade.
+    for (int i = 0; i < 20000; i += 120) {
+        double power = 0;
+        for (int j = 0; j < 480; ++j) power += std::pow(out[(i+j)*ch+8], 2);
+        assert(power/480 > .05 && power/480 < .115);
+    }
+    st.Reset();
+    assert(st.ActiveChannels() == 0);
+    printf("[PASS] TestMaximumSurroundTransition\n");
+}
+
 int main() {
     TestInputQueue();
+    TestMaximumStreaming();
+    TestMaximumChord();
+    TestMaximumSurroundTransition();
+    TestDspBackend(AudioDspMode::Maximum, "maximum");
+    TestSparseSurround(AudioDspMode::Maximum, "maximum");
+    for (int quarter = 5; quarter <= 16; ++quarter)
+        TestCriFixedPeriodEventStream(AudioDspMode::Maximum, "maximum", quarter / 4.0);
+    TestToggleTransitionsZeroDropout(AudioDspMode::Maximum, "maximum");
+    TestDspBackend(AudioDspMode::Bungee, "bungee");
     TestDspBackend(AudioDspMode::Sonic, "sonic");
     TestDspBackend(AudioDspMode::Signalsmith, "signalsmith");
-    TestSignalsmithSparseSurround();
+    TestSparseSurround(AudioDspMode::Bungee, "bungee");
+    TestSparseSurround(AudioDspMode::Signalsmith, "signalsmith");
     TestSonicHotFloatNoWrap();
     TestNullPassthrough1x();
+    TestCriFixedPeriodEventStream(AudioDspMode::Bungee, "bungee", 1.25);
+    TestCriFixedPeriodEventStream(AudioDspMode::Bungee, "bungee", 1.5);
+    TestCriFixedPeriodEventStream(AudioDspMode::Bungee, "bungee", 1.75);
+    TestCriFixedPeriodEventStream(AudioDspMode::Bungee, "bungee", 2.0);
+    TestCriFixedPeriodEventStream(AudioDspMode::Bungee, "bungee", 4.0);
     TestCriFixedPeriodEventStream(AudioDspMode::Sonic, "sonic", 1.5);
     TestCriFixedPeriodEventStream(AudioDspMode::Sonic, "sonic", 2.0);
     TestCriFixedPeriodEventStream(AudioDspMode::Sonic, "sonic", 4.0);
@@ -601,6 +731,7 @@ int main() {
     TestCriFixedPeriodEventStream(AudioDspMode::Signalsmith, "signalsmith", 1.5);
     TestCriFixedPeriodEventStream(AudioDspMode::Signalsmith, "signalsmith", 1.75);
     TestCriFixedPeriodEventStream(AudioDspMode::Signalsmith, "signalsmith", 2.0);
+    TestToggleTransitionsZeroDropout(AudioDspMode::Bungee, "bungee");
     TestToggleTransitionsZeroDropout(AudioDspMode::Sonic, "sonic");
     TestToggleTransitionsZeroDropout(AudioDspMode::Signalsmith, "signalsmith");
     TestCenterChannelClearsSilentFlag();

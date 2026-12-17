@@ -12,12 +12,20 @@ Designed for single-player JRPGs and story-heavy games (*Final Fantasy*, *Person
   - At `1.0×` (or when audio speed-up is toggled OFF): literal bit-exact passthrough — zero background audio thread, zero swapped event handles, zero error swallowing. Sleep/resume, Bluetooth headphones, and audio sink hot-plug recover natively.
   - At `> 1.0×`: stretches audio in-place inside `IAudioRenderClient::ReleaseBuffer`, leaves `GetCurrentPadding` native, uses a QPC-timed padding-driven extra wake for fixed-period `EVENTCALLBACK` streams (like CRI Atom / FAudio under Proton `winepulse.drv`), and translates `IAudioClock::GetPosition` / `IAudioClock2::GetDevicePosition` monotonically so pre-rendered video cutscenes stay in lockstep.
 - **Pluggable pitch-preserving DSP ([src/stretcher.h](src/stretcher.h)):**
-  - `signalsmith` (default, MIT): `80 ms / 10 ms` (`8×` overlap) polyphonic STFT phase vocoder tuned for time-compression (`1.25×–4.0×`) with automatic sparse-channel compaction (skips silent surround channels in 7.1.4 containers for ~6× lower CPU).
+  - **`maximum`** uses more CPU to preserve the texture of dialogue. It aligns overlapping sections of the original waveform across all active channels. When the spectrum stays steady, it fades to Bungee to hold musical notes in tune. It skips unused surround channels and keeps the waveform history when another channel starts playing.
+  - `bungee` (default, MPL-2.0) uses spectral partial tracking with shared channel phase and sparse-channel compaction.
+  - `signalsmith` (MIT): `80 ms / 20 ms` (`4×` overlap) polyphonic STFT phase vocoder with sparse-channel compaction.
   - `sonic` (Apache-2.0): ~25 ms latency speech TD-PSOLA with sinusoidal overlap-add.
   - `off`: skips WASAPI hook installation completely.
 - **Gamescope-safe HUD & input ([src/deck_input.h](src/deck_input.h) + [src/hud.h](src/hud.h)):**
   - Zero-asset GDI+ vector speed pill mapped once per window with constant `SourceConstantAlpha=255` (prevents Gamescope/XWayland from dropping `KeyRelease` events).
   - **Cyan pill + audio bars** = audio speed-up ON · **Amber pill + slashed bars** = audio native `1.0×`.
+
+## Trying Maximum mode
+
+Set `AudioStretchMode=maximum` in `cutscene_turbo.ini` and restart the game. On Steam Deck, the wrapper prefers `~/.config/cutscene-turbo/<SteamAppId>.ini` if present. Check for `AudioMode=maximum` in `cutscene_turbo_status.ini` beside the game executable after launch.
+
+Start at 1.5× or 1.75× with a familiar line of dialogue over music. Both streams use the same mode. The algorithm works on the mix, so fast or overlapping sounds can still lose detail. To compare with the previous engine, set `AudioStretchMode=bungee` and restart. F4/L5 switches between the selected mode and native-speed audio.
 
 ## Controls (configurable in `cutscene_turbo.ini`)
 | Action | Keyboard (Windows) | Suggested Steam Deck Back Paddle |
@@ -58,11 +66,8 @@ Download the latest release from the [Releases](https://github.com/bryanroscoe/c
 
 ## Building & Testing from Source
 ```bash
-# Run native C++ unit & mock-winepulse simulator tests (19 tests)
-c++ -O2 -Wall -Wextra -std=c++17 -DSONIC_USE_SIN \
-  -Isrc -Ithird_party/sonic -Ithird_party/signalsmith-stretch \
-  tests/test_suite.cpp third_party/sonic/sonic.c -o /tmp/cutscene-turbo-tests -lm \
-  && /tmp/cutscene-turbo-tests
+# Run native C++20 tests and the mock audio device
+./tests/run.sh
 
 # Cross-compile Windows x64 version.dll + dwmapi.dll with Zig 0.15.2
 ./build.sh
@@ -70,4 +75,4 @@ c++ -O2 -Wall -Wextra -std=c++17 -DSONIC_USE_SIN \
 
 ## License
 - Original `cutscene-turbo` code and releases: **All Rights Reserved** — see [LICENSE](LICENSE).
-- Vendored third-party libraries under `third_party/` remain under their respective permissive licenses (BSD-2-Clause, Apache-2.0, MIT) — see [THIRD_PARTY.md](THIRD_PARTY.md).
+- Vendored third-party libraries under `third_party/` remain under their respective open-source licenses (BSD-2-Clause, BSD-like/FFTPACKv5, Apache-2.0, MIT, and MPL-2.0) — see [THIRD_PARTY.md](THIRD_PARTY.md).

@@ -21,5 +21,6 @@ This repository contains original source code and binaries created by Bryan Rosc
 
 2. Third-Party Components
    The third-party libraries vendored under `third_party/` remain subject to their
-   respective open-source licenses (BSD-2-Clause, Apache-2.0, and MIT). See
-   `THIRD_PARTY.md` and the license files inside `third_party/` for full details.
+   respective open-source licenses (BSD-2-Clause, BSD-like/FFTPACKv5, Apache-2.0,
+   MIT, and MPL-2.0). See `THIRD_PARTY.md` and the license files inside
+   `third_party/` for full details.

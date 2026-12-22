@@ -1,4 +1,5 @@
 #pragma once
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
@@ -195,6 +196,9 @@ public:
                 m_backlogInFrames = 0.0;
                 return outFrames;
             }
+
+            // Bungee counts input frames in an int. Past 2^31 it reads out of bounds.
+            if (m_bungeeStream->inputPosition() > m_bungeeRestartFrame) ConfigureBungee(activeN);
 
             int totalOut = 0;
             int offset = 0;
@@ -395,6 +399,7 @@ public:
     }
     int SampleRate() const { return m_sampleRate; }
     AudioDspMode Mode() const { return m_mode; }
+    void SetBungeeRestartFrame(int frame) { m_bungeeRestartFrame = frame; }
 
 private:
     void DetectActiveChannels(const float* inInterleaved, int numFrames) {
@@ -461,6 +466,7 @@ private:
     std::unique_ptr<Bungee::Stretcher<Bungee::Basic>> m_bungeeStretcher;
     std::unique_ptr<Bungee::Stream<Bungee::Basic>> m_bungeeStream;
     bool m_bungeeReady = false;
+    int m_bungeeRestartFrame = INT_MAX - (1 << 24);
 
     uint32_t m_activeMask = 0;
     std::vector<int> m_activeList;

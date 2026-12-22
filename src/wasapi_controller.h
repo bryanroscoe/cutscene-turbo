@@ -673,7 +673,9 @@ private:
     void ConvertToFloat(const void* src, uint32_t frames, float* dst) const {
         size_t n = (size_t)frames * (size_t)channels;
         if (format == SampleFormat::Float32) {
-            memcpy(dst, src, n * sizeof(float));
+            // The spectral engines carry one NaN or infinity into everything after it.
+            const float* s = (const float*)src;
+            for (size_t i = 0; i < n; ++i) dst[i] = isfinite(s[i]) ? s[i] : 0.0f;
         } else if (format == SampleFormat::Int16) {
             const int16_t* s = (const int16_t*)src;
             for (size_t i = 0; i < n; ++i) dst[i] = (float)s[i] * (1.0f / 32768.0f);

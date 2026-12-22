@@ -24,6 +24,7 @@
    - License: MPL-2.0 (weak file-level copyleft; see `third_party/bungee/LICENSE`)
    - Repository: https://github.com/bungee-audio-stretch/bungee
    - Pinned commit: `f52feafedd8e7423982daba1a9a48f7ddfd76f85`
+   - Local change: `src/Stretcher.cpp` handles channels that cancel each other in `analyseGrain`
 
 6. **PFFFT** (`third_party/bungee/pffft/`)
    - License: BSD-like / FFTPACKv5 (see license header in `third_party/bungee/pffft/pffft.h`)

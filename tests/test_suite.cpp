@@ -599,8 +599,9 @@ static void TestClockTranslation() {
 
 // Engines start with a backlog when turbo turns on. A game that polls the clock
 // between device periods must not see it jump ahead of the audio or step back.
+// Quiet audio on a full buffer reaches turbo without the raw priming writes.
 static void TestClockAcrossToggles(AudioDspMode mode, const char* name) {
-    for (double speed : {1.25, 2.0, 4.0}) {
+    for (bool quiet : {false, true}) for (double speed : {1.25, 2.0, 4.0}) {
         MockWinePulse dev;
         dev.heldFrames = 0;
         dev.clockWrittenFrames = 0;
@@ -608,21 +609,25 @@ static void TestClockAcrossToggles(AudioDspMode mode, const char* name) {
         assert(ctrl.Init(48000, 2, SampleFormat::Float32, 8, 1440, 480, mode));
         ctrl.hasEvent = true;
         uint64_t written = 0, previous = 0, nowUs = 0;
+        auto write = [&](double targetSpeed) {
+            float* ptr = nullptr;
+            assert(dev.GetBuffer(480, &ptr) == 0);
+            ctrl.OnGetBuffer(480, ptr);
+            for (int i = 0; i < 480; ++i, ++written)
+                ptr[2*i] = ptr[2*i+1] = quiet ? 0.f : .3f * (float)sin(2*kPi*150*written/48000);
+            assert(ctrl.OnReleaseBuffer(480, 0, targetSpeed, nowUs,
+                [&](uint32_t c, uint32_t f) { return dev.ReleaseBuffer(c, f); },
+                [&](uint32_t* p) { return dev.GetPadding(p); },
+                [&]() { dev.eventSignaled = true; }) == 0);
+        };
+        if (quiet) { write(1.0); write(1.0); }
         for (int tick = 0; tick < 200; ++tick) {
             const bool turbo = (tick >= 50 && tick < 100) || tick >= 150;
             dev.Tick10ms(); nowUs += 10000;
             for (int guard = 0; dev.eventSignaled && guard < 20; ++guard) {
                 dev.eventSignaled = false;
                 if (dev.bufFrames - dev.heldFrames < 480) break;
-                float* ptr = nullptr;
-                assert(dev.GetBuffer(480, &ptr) == 0);
-                ctrl.OnGetBuffer(480, ptr);
-                for (int i = 0; i < 480; ++i, ++written)
-                    ptr[2*i] = ptr[2*i+1] = .3f * (float)sin(2*kPi*150*written/48000);
-                assert(ctrl.OnReleaseBuffer(480, 0, turbo ? speed : 1.0, nowUs,
-                    [&](uint32_t c, uint32_t f) { return dev.ReleaseBuffer(c, f); },
-                    [&](uint32_t* p) { return dev.GetPadding(p); },
-                    [&]() { dev.eventSignaled = true; }) == 0);
+                write(turbo ? speed : 1.0);
             }
             const uint64_t played = dev.clockWrittenFrames - dev.heldFrames;
             for (uint32_t ahead = 0; ahead < std::min(dev.heldFrames, 480u); ahead += 96) {
@@ -633,6 +638,18 @@ static void TestClockAcrossToggles(AudioDspMode mode, const char* name) {
         }
         // Only the audio still buffered separates the clock from the game's writes.
         assert(written - previous < 24000);
+
+        // Writes the device refuses must not move the clock.
+        const uint64_t end = dev.clockWrittenFrames;
+        const uint64_t before = ctrl.TranslateClockPosition(end, 48000);
+        for (int i = 0; i < 20; ++i) {
+            std::vector<float> lost(480 * 2, 0.1f);
+            ctrl.OnGetBuffer(480, lost.data());
+            ctrl.OnReleaseBuffer(480, 0, speed, nowUs,
+                [](uint32_t, uint32_t) { return MockWinePulse::kDeviceInvalidated; },
+                [&](uint32_t* p) { return dev.GetPadding(p); }, []() {});
+        }
+        assert(ctrl.TranslateClockPosition(end, 48000) == before);
     }
     printf("[PASS] TestClockAcrossToggles(%s)\n", name);
 }

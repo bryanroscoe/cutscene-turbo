@@ -267,8 +267,8 @@ struct WasapiStreamController {
             }
             targetPadding = ComputeTarget(maxCommit > 0 ? maxCommit : periodFrames);
             state = State::Priming;
-            // Anchor the map where the untranslated clock left off.
-            PublishClockPoint(devCumFrames, appCumFrames);
+            // Start the map where the untranslated clock left off.
+            if (clockCount == 0) PublishClockPoint(devCumFrames, appCumFrames);
             everStretched.store(true, std::memory_order_release);
         }
 

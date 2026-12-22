@@ -267,6 +267,8 @@ struct WasapiStreamController {
             }
             targetPadding = ComputeTarget(maxCommit > 0 ? maxCommit : periodFrames);
             state = State::Priming;
+            // Start the map where the untranslated clock left off.
+            if (clockCount == 0) PublishClockPoint(devCumFrames, appCumFrames);
             everStretched.store(true, std::memory_order_release);
         }
 
@@ -643,6 +645,10 @@ private:
     }
 
     void PublishClockPoint(uint64_t devF, uint64_t appF) {
+        // The engine's startup backlog can place a point behind the previous one.
+        // Hold the clock there: readers subtract neighbouring points as unsigned.
+        if (clockCount > 0)
+            appF = std::max(appF, clockRing[(clockHead + kClockRingSize - 1) % kClockRingSize].appFrames);
         uint32_t s = clockSeq.load(std::memory_order_relaxed);
         clockSeq.store(s + 1, std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_release);

@@ -1,4 +1,5 @@
 #pragma once
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
@@ -155,7 +156,7 @@ public:
             size_t inSamples = (size_t)numFrames * (size_t)m_channels;
             if (m_sonicInScratch.size() < inSamples) m_sonicInScratch.resize(inSamples);
             for (size_t i = 0; i < inSamples; ++i) {
-                float v = inInterleaved[i] * 0.5f;
+                float v = inInterleaved[i] * 0.5f * AnalysisWeight((int)(i % (size_t)m_channels));
                 if (v > 1.0f) v = 1.0f;
                 else if (v < -1.0f) v = -1.0f;
                 m_sonicInScratch[i] = v;
@@ -173,7 +174,7 @@ public:
                 size_t addSz = (size_t)got * (size_t)m_channels;
                 outInterleaved.resize(oldSz + addSz);
                 float* dst = outInterleaved.data() + oldSz;
-                for (size_t i = 0; i < addSz; ++i) dst[i] = m_pullScratch[i] * 2.0f;
+                for (size_t i = 0; i < addSz; ++i) dst[i] = m_pullScratch[i] * 2.0f / AnalysisWeight((int)(i % (size_t)m_channels));
                 totalGot += got;
             }
             m_backlogInFrames += (double)numFrames - (double)totalGot * m_speed;
@@ -196,6 +197,9 @@ public:
                 return outFrames;
             }
 
+            // Bungee counts input frames in an int. Past 2^31 it reads out of bounds.
+            if (m_bungeeStream->inputPosition() > m_bungeeRestartFrame) ConfigureBungee(activeN);
+
             int totalOut = 0;
             int offset = 0;
             while (offset < numFrames) {
@@ -214,7 +218,7 @@ public:
                 for (int i = 0; i < chunk; ++i) {
                     const float* src = inInterleaved + (size_t)(offset + i) * (size_t)m_channels;
                     for (int k = 0; k < activeN; ++k)
-                        m_inPlanar[(size_t)k][(size_t)i] = src[m_activeList[(size_t)k]];
+                        m_inPlanar[(size_t)k][(size_t)i] = src[m_activeList[(size_t)k]] * AnalysisWeight(m_activeList[(size_t)k]);
                 }
 
                 int got = m_bungeeStream->process(m_constInPtrs.data(), m_outPtrs.data(), chunk, outReq, 1.0);
@@ -229,7 +233,7 @@ public:
                     for (int i = 0; i < got; ++i) {
                         float* f = dst + (size_t)i * (size_t)m_channels;
                         for (int k = 0; k < activeN; ++k)
-                            f[m_activeList[(size_t)k]] = m_outPlanar[(size_t)k][(size_t)i];
+                            f[m_activeList[(size_t)k]] = m_outPlanar[(size_t)k][(size_t)i] / AnalysisWeight(m_activeList[(size_t)k]);
                     }
                     totalOut += got;
                 }
@@ -319,7 +323,7 @@ public:
                 size_t addSz = (size_t)got * (size_t)m_channels;
                 outInterleaved.resize(oldSz + addSz);
                 float* dst = outInterleaved.data() + oldSz;
-                for (size_t i = 0; i < addSz; ++i) dst[i] = m_pullScratch[i] * 2.0f;
+                for (size_t i = 0; i < addSz; ++i) dst[i] = m_pullScratch[i] * 2.0f / AnalysisWeight((int)(i % (size_t)m_channels));
                 totalGot += got;
             }
             m_backlogInFrames = 0.0;
@@ -348,7 +352,7 @@ public:
             for (int i = 0; i < got; ++i) {
                 float* f = dst + (size_t)i * (size_t)m_channels;
                 for (int k = 0; k < activeN; ++k)
-                    f[m_activeList[(size_t)k]] = m_outPlanar[(size_t)k][(size_t)i];
+                    f[m_activeList[(size_t)k]] = m_outPlanar[(size_t)k][(size_t)i] / AnalysisWeight(m_activeList[(size_t)k]);
             }
             m_backlogInFrames = 0.0;
             return got;
@@ -395,6 +399,7 @@ public:
     }
     int SampleRate() const { return m_sampleRate; }
     AudioDspMode Mode() const { return m_mode; }
+    void SetBungeeRestartFrame(int frame) { m_bungeeRestartFrame = frame; }
 
 private:
     void DetectActiveChannels(const float* inInterleaved, int numFrames) {
@@ -461,6 +466,7 @@ private:
     std::unique_ptr<Bungee::Stretcher<Bungee::Basic>> m_bungeeStretcher;
     std::unique_ptr<Bungee::Stream<Bungee::Basic>> m_bungeeStream;
     bool m_bungeeReady = false;
+    int m_bungeeRestartFrame = INT_MAX - (1 << 24);
 
     uint32_t m_activeMask = 0;
     std::vector<int> m_activeList;

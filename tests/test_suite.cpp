@@ -73,7 +73,7 @@ static void TestInputQueue() {
     printf("[PASS] TestInputQueue\n");
 }
 
-static void TestDspBackend(AudioDspMode mode, const char* name) {
+static void TestDspBackend(AudioDspMode mode, const char* name, float rightGain = 1.0f) {
     const int sr = 48000;
     const int ch = 2;
     const double f0 = 160.0; // Voice fundamental (300 samples/period)
@@ -86,7 +86,7 @@ static void TestDspBackend(AudioDspMode mode, const char* name) {
                 + 0.25f * (float)sin(2 * kPi * 2 * f0 * t + 0.4)
                 + 0.12f * (float)sin(2 * kPi * 3 * f0 * t + 0.8);
         src[(size_t)i * ch + 0] = v;
-        src[(size_t)i * ch + 1] = v;
+        src[(size_t)i * ch + 1] = v * rightGain;
     }
 
     double speeds[] = { 1.5, 2.0, 2.5 };
@@ -125,8 +125,45 @@ static void TestDspBackend(AudioDspMode mode, const char* name) {
         assert(fabs(ratio - spd) < 0.12);
         assert(fabs(estF0 - f0) < 6.0);
         assert(gainRatio > 0.80 && gainRatio < 1.20);
+        for (int i = outFrames / 4; i < (outFrames * 3) / 4; ++i)
+            assert(fabs(out[(size_t)i * ch] * rightGain - out[(size_t)i * ch + 1]) < 0.01);
     }
-    printf("[PASS] TestDspBackend(%s)\n", name);
+    printf("[PASS] TestDspBackend(%s, right channel x%.0f)\n", name, rightGain);
+}
+
+static double ToneRms(const std::vector<float>& x, size_t from) {
+    double energy = 0;
+    for (size_t i = from; i < x.size(); ++i) energy += x[i] * x[i];
+    return sqrt(energy / (double)(x.size() - from));
+}
+
+// Bungee's stream restarts before its 32-bit input position can overflow.
+static void TestBungeeRestart() {
+    AudioStretcher st;
+    assert(st.Init(AudioDspMode::Bungee, 48000, 2));
+    st.SetTempo(2.0);
+    st.SetBungeeRestartFrame(48000);
+    std::vector<float> in(480 * 2), out;
+    double requested = 0;
+    for (int block = 0; block < 180; ++block) {
+        for (int i = 0; i < 480; ++i)
+            in[2*i] = in[2*i+1] = .4f * (float)sin(2*kPi*160*(block*480+i)/48000);
+        st.Process(in.data(), 480, out);
+        requested += 240;
+        assert(fabs(out.size()/2.0 - requested) < 1.000001);
+    }
+    // The restart itself costs one short gap while the new stream fills.
+    int gaps = 0, silent = 0, longest = 0;
+    for (size_t i = 9600; i < out.size(); i += 2) {
+        silent = fabs(out[i]) < 1e-3f ? silent + 1 : 0;
+        if (silent == 240) ++gaps;
+        longest = std::max(longest, silent);
+    }
+    printf("  Bungee restart: %d gap, %.1f ms\n", gaps, longest / 48.0);
+    assert(gaps == 1 && longest < 4800);
+    const double rms = ToneRms(out, out.size() - 9600);
+    assert(rms > .25 && rms < .32);
+    printf("[PASS] TestBungeeRestart\n");
 }
 
 // Sparse 12ch surround compaction test (like FFRS 7.1.4 with only L/R active, then Center wakes up)
@@ -597,6 +634,30 @@ static void TestClockTranslation() {
     printf("[PASS] TestClockTranslation (monotonic byte units + QPC + Reset)\n");
 }
 
+// One bad sample from the game must not reach the device or silence the engine.
+static void TestNonFiniteInput(AudioDspMode mode, const char* name) {
+    MockWinePulse dev;
+    WasapiStreamController ctrl;
+    assert(ctrl.Init(48000, 2, SampleFormat::Float32, 8, 1440, 480, mode));
+    for (int tick = 0; tick < 200; ++tick) {
+        dev.Tick10ms();
+        float* ptr = nullptr;
+        assert(dev.GetBuffer(480, &ptr) == 0);
+        ctrl.OnGetBuffer(480, ptr);
+        for (int i = 0; i < 480; ++i)
+            ptr[2*i] = ptr[2*i+1] = .4f * (float)sin(2*kPi*160*(tick*480+i)/48000);
+        if (tick == 50) ptr[10] = NAN;
+        if (tick == 60) ptr[11] = INFINITY;
+        assert(ctrl.OnReleaseBuffer(480, 0, 1.5, tick * 10000ULL,
+            [&](uint32_t c, uint32_t f) { return dev.ReleaseBuffer(c, f); },
+            [&](uint32_t* p) { return dev.GetPadding(p); }, []() {}) == 0);
+    }
+    for (float v : dev.hwOut) assert(std::isfinite(v));
+    const double rms = ToneRms(dev.hwOut, dev.hwOut.size() - 9600);
+    assert(rms > .25 && rms < .32);
+    printf("[PASS] TestNonFiniteInput(%s)\n", name);
+}
+
 // Engines start with a backlog when turbo turns on. A game that polls the clock
 // between device periods must not see it jump ahead of the audio or step back.
 static void TestClockAcrossToggles(AudioDspMode mode, const char* name) {
@@ -755,6 +816,11 @@ int main() {
     TestDspBackend(AudioDspMode::Bungee, "bungee");
     TestDspBackend(AudioDspMode::Sonic, "sonic");
     TestDspBackend(AudioDspMode::Signalsmith, "signalsmith");
+    TestDspBackend(AudioDspMode::Maximum, "maximum", -1.0f);
+    TestDspBackend(AudioDspMode::Bungee, "bungee", -1.0f);
+    TestDspBackend(AudioDspMode::Sonic, "sonic", -1.0f);
+    TestDspBackend(AudioDspMode::Signalsmith, "signalsmith", -1.0f);
+    TestBungeeRestart();
     TestSparseSurround(AudioDspMode::Bungee, "bungee");
     TestSparseSurround(AudioDspMode::Signalsmith, "signalsmith");
     TestSonicHotFloatNoWrap();
@@ -782,6 +848,10 @@ int main() {
     TestClockAcrossToggles(AudioDspMode::Signalsmith, "signalsmith");
     TestClockAcrossToggles(AudioDspMode::Bungee, "bungee");
     TestClockAcrossToggles(AudioDspMode::Maximum, "maximum");
+    TestNonFiniteInput(AudioDspMode::Sonic, "sonic");
+    TestNonFiniteInput(AudioDspMode::Signalsmith, "signalsmith");
+    TestNonFiniteInput(AudioDspMode::Bungee, "bungee");
+    TestNonFiniteInput(AudioDspMode::Maximum, "maximum");
     printf("\nALL CUTSCENE-TURBO TESTS PASSED!\n");
     return 0;
 }

@@ -23,7 +23,7 @@ Designed for single-player JRPGs and story-heavy games (*Final Fantasy*, *Person
 
 ## Trying Maximum mode
 
-Maximum, and Bungee as the default, are newer than v0.3.2. Until the next release, [build from source](#building--testing-from-source) to use them.
+Maximum and Bungee are newer than v0.3.2, which uses Signalsmith. Until the next release, [build from source](#building--testing-from-source) to use them.
 
 Set `AudioStretchMode=maximum` in `cutscene_turbo.ini` and restart the game. On Steam Deck, the wrapper prefers `~/.config/cutscene-turbo/<SteamAppId>.ini` if present. Check for `AudioMode=maximum` in `cutscene_turbo_status.ini` beside the game executable after launch.
 

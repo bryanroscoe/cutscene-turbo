@@ -156,7 +156,7 @@ public:
             size_t inSamples = (size_t)numFrames * (size_t)m_channels;
             if (m_sonicInScratch.size() < inSamples) m_sonicInScratch.resize(inSamples);
             for (size_t i = 0; i < inSamples; ++i) {
-                float v = inInterleaved[i] * 0.5f * AnalysisWeight((int)(i % (size_t)m_channels));
+                float v = inInterleaved[i] * 0.5f;
                 if (v > 1.0f) v = 1.0f;
                 else if (v < -1.0f) v = -1.0f;
                 m_sonicInScratch[i] = v;
@@ -174,7 +174,7 @@ public:
                 size_t addSz = (size_t)got * (size_t)m_channels;
                 outInterleaved.resize(oldSz + addSz);
                 float* dst = outInterleaved.data() + oldSz;
-                for (size_t i = 0; i < addSz; ++i) dst[i] = m_pullScratch[i] * 2.0f / AnalysisWeight((int)(i % (size_t)m_channels));
+                for (size_t i = 0; i < addSz; ++i) dst[i] = m_pullScratch[i] * 2.0f;
                 totalGot += got;
             }
             m_backlogInFrames += (double)numFrames - (double)totalGot * m_speed;
@@ -218,7 +218,7 @@ public:
                 for (int i = 0; i < chunk; ++i) {
                     const float* src = inInterleaved + (size_t)(offset + i) * (size_t)m_channels;
                     for (int k = 0; k < activeN; ++k)
-                        m_inPlanar[(size_t)k][(size_t)i] = src[m_activeList[(size_t)k]] * AnalysisWeight(m_activeList[(size_t)k]);
+                        m_inPlanar[(size_t)k][(size_t)i] = src[m_activeList[(size_t)k]];
                 }
 
                 int got = m_bungeeStream->process(m_constInPtrs.data(), m_outPtrs.data(), chunk, outReq, 1.0);
@@ -233,7 +233,7 @@ public:
                     for (int i = 0; i < got; ++i) {
                         float* f = dst + (size_t)i * (size_t)m_channels;
                         for (int k = 0; k < activeN; ++k)
-                            f[m_activeList[(size_t)k]] = m_outPlanar[(size_t)k][(size_t)i] / AnalysisWeight(m_activeList[(size_t)k]);
+                            f[m_activeList[(size_t)k]] = m_outPlanar[(size_t)k][(size_t)i];
                     }
                     totalOut += got;
                 }
@@ -323,7 +323,7 @@ public:
                 size_t addSz = (size_t)got * (size_t)m_channels;
                 outInterleaved.resize(oldSz + addSz);
                 float* dst = outInterleaved.data() + oldSz;
-                for (size_t i = 0; i < addSz; ++i) dst[i] = m_pullScratch[i] * 2.0f / AnalysisWeight((int)(i % (size_t)m_channels));
+                for (size_t i = 0; i < addSz; ++i) dst[i] = m_pullScratch[i] * 2.0f;
                 totalGot += got;
             }
             m_backlogInFrames = 0.0;
@@ -352,7 +352,7 @@ public:
             for (int i = 0; i < got; ++i) {
                 float* f = dst + (size_t)i * (size_t)m_channels;
                 for (int k = 0; k < activeN; ++k)
-                    f[m_activeList[(size_t)k]] = m_outPlanar[(size_t)k][(size_t)i] / AnalysisWeight(m_activeList[(size_t)k]);
+                    f[m_activeList[(size_t)k]] = m_outPlanar[(size_t)k][(size_t)i];
             }
             m_backlogInFrames = 0.0;
             return got;

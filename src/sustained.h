@@ -7,11 +7,6 @@
 #include "bungee/Bungee.h"
 #include "signalsmith-linear/fft.h"
 
-// Bungee and Sonic analyse the plain sum of the channels. Exactly opposite
-// channels sum to zero and lose their pitch, so give odd channels (the right
-// side of each pair) a smaller share going in and undo it coming out.
-inline constexpr float AnalysisWeight(int channel) { return channel & 1 ? 0.6f : 1.0f; }
-
 // Render held notes through Bungee's grain API. At unity pitch it takes an
 // eight-hop window and returns one hop, timestamped two requests behind.
 // Staying on that same grid lets the waveform path take over on changes.
@@ -68,12 +63,8 @@ public:
         }
 
         const int n = 8 * hop_;
-        for (int k = 0; k < (int)layout_.size(); ++k) {
-            const float* source = history + (size_t)layout_[k] * stride;
-            float* weighted = input_.data() + (size_t)k * n;
-            const float weight = AnalysisWeight(layout_[k]);
-            for (int i = 0; i < n; ++i) weighted[i] = source[i] * weight;
-        }
+        for (int k = 0; k < (int)layout_.size(); ++k)
+            std::copy_n(history + (size_t)layout_[k] * stride, n, input_.data() + (size_t)k * n);
         Bungee::Request r{position, speed, 1, !primed_, resampleMode_autoOut};
         engine_->specifyGrain(r, position - n / 2);
         engine_->analyseGrain(input_.data(), n);
@@ -98,11 +89,9 @@ public:
         for (int c : layout_) {
             const float* a = continuation + (size_t)c * stride;
             const float* b = chunk_.data + index_[c] * chunk_.channelStride;
-            const float gain = 1.f / AnalysisWeight(c);
             for (int i = 0; i < hop_; ++i) {
-                const float tonal = b[i] * gain;
-                cross += a[i] * tonal;
-                energy += a[i] * a[i] + tonal * tonal;
+                cross += a[i] * b[i];
+                energy += a[i] * a[i] + b[i] * b[i];
             }
         }
         if (mixStart_ == 0) polarity_ = cross < 0 ? -1.f : 1.f;
@@ -117,7 +106,7 @@ public:
         if (!chunk_.data || phase >= chunk_.frameCount || index_[c] < 0) return waveform;
         const float mix = mixStart_ + (mixEnd_ - mixStart_) * fade;
         if (mix == 0) return waveform;
-        const float tonal = polarity_ / AnalysisWeight(c) * chunk_.data[index_[c] * chunk_.channelStride + phase];
+        const float tonal = polarity_ * chunk_.data[index_[c] * chunk_.channelStride + phase];
         if (mix == 1) return tonal;
         const float compensation = powerStart_ + (powerEnd_ - powerStart_) * fade;
         const float power = 1.f - 2.f * compensation * mix * (1.f - mix);

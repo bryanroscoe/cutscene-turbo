@@ -74,7 +74,12 @@ void Internal::Stretcher::analyseGrain(const float *data, std::ptrdiff_t stride,
 
 		for (int i = 0; i < grain.validBinCount; ++i)
 		{
-			const auto x = transformed.row(i).sum();
+			// Local change: a plain sum of the channels vanishes, and takes the pitch with it,
+			// when left and right are opposite. Add odd channels quieter and a quarter turn
+			// away, so neither opposite nor quadrature stereo cancels.
+			std::complex<float> x{};
+			for (Eigen::Index c = 0; c < transformed.cols(); ++c)
+				x += c & 1 ? transformed(i, c) * std::complex<float>{0, 0.6f} : transformed(i, c);
 			grain.energy[i] = x.real() * x.real() + x.imag() * x.imag();
 			grain.phase[i] = Phase::fromRadians(std::arg(x));
 		}

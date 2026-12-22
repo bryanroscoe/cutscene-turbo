@@ -597,6 +597,46 @@ static void TestClockTranslation() {
     printf("[PASS] TestClockTranslation (monotonic byte units + QPC + Reset)\n");
 }
 
+// Engines start with a backlog when turbo turns on. A game that polls the clock
+// between device periods must not see it jump ahead of the audio or step back.
+static void TestClockAcrossToggles(AudioDspMode mode, const char* name) {
+    for (double speed : {1.25, 2.0, 4.0}) {
+        MockWinePulse dev;
+        dev.heldFrames = 0;
+        dev.clockWrittenFrames = 0;
+        WasapiStreamController ctrl;
+        assert(ctrl.Init(48000, 2, SampleFormat::Float32, 8, 1440, 480, mode));
+        ctrl.hasEvent = true;
+        uint64_t written = 0, previous = 0, nowUs = 0;
+        for (int tick = 0; tick < 200; ++tick) {
+            const bool turbo = (tick >= 50 && tick < 100) || tick >= 150;
+            dev.Tick10ms(); nowUs += 10000;
+            for (int guard = 0; dev.eventSignaled && guard < 20; ++guard) {
+                dev.eventSignaled = false;
+                if (dev.bufFrames - dev.heldFrames < 480) break;
+                float* ptr = nullptr;
+                assert(dev.GetBuffer(480, &ptr) == 0);
+                ctrl.OnGetBuffer(480, ptr);
+                for (int i = 0; i < 480; ++i, ++written)
+                    ptr[2*i] = ptr[2*i+1] = .3f * (float)sin(2*kPi*150*written/48000);
+                assert(ctrl.OnReleaseBuffer(480, 0, turbo ? speed : 1.0, nowUs,
+                    [&](uint32_t c, uint32_t f) { return dev.ReleaseBuffer(c, f); },
+                    [&](uint32_t* p) { return dev.GetPadding(p); },
+                    [&]() { dev.eventSignaled = true; }) == 0);
+            }
+            const uint64_t played = dev.clockWrittenFrames - dev.heldFrames;
+            for (uint32_t ahead = 0; ahead < std::min(dev.heldFrames, 480u); ahead += 96) {
+                const uint64_t position = ctrl.TranslateClockPosition(played + ahead, 48000);
+                assert(position >= previous && position <= written);
+                previous = position;
+            }
+        }
+        // Only the audio still buffered separates the clock from the game's writes.
+        assert(written - previous < 24000);
+    }
+    printf("[PASS] TestClockAcrossToggles(%s)\n", name);
+}
+
 // A single output clock must survive tiny buffers, wraparound and live speed
 // changes. The right channel is inverted to catch independent splice choices.
 static void TestMaximumStreaming() {
@@ -738,6 +778,10 @@ int main() {
     TestPaddingCheckedStream();
     TestDeviceInvalidationAndRecovery();
     TestClockTranslation();
+    TestClockAcrossToggles(AudioDspMode::Sonic, "sonic");
+    TestClockAcrossToggles(AudioDspMode::Signalsmith, "signalsmith");
+    TestClockAcrossToggles(AudioDspMode::Bungee, "bungee");
+    TestClockAcrossToggles(AudioDspMode::Maximum, "maximum");
     printf("\nALL CUTSCENE-TURBO TESTS PASSED!\n");
     return 0;
 }

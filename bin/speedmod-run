@@ -78,7 +78,10 @@ with open(path, "rb") as f:
     for _ in range(num_sections):
         sh = f.read(40)
         vsize, vaddr, rsize, rptr = struct.unpack_from("<IIII", sh, 8)
-        sections.append((vaddr, max(vsize, rsize), rptr))
+        # The loader maps VirtualSize bytes. Raw size can be far larger: Godot packs its
+        # whole data file into a section whose VirtualSize is 8 bytes, and using the raw
+        # size there swallows the RVAs of every section after it, .idata included.
+        sections.append((vaddr, vsize or rsize, rptr))
 
     def rva_to_off(rva):
         for va, sz, rp in sections:

@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+# Launch wrapper: PE import detection.
+python3 -I tests/test_proxy_detect.py
 out="$(mktemp -d)"
 trap 'rm -rf "$out"' EXIT
 

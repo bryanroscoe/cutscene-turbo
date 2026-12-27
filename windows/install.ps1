@@ -52,7 +52,10 @@ function Detect-ProxyName([string]$Dir) {
                 $vaddr = [BitConverter]::ToUInt32($bytes, $s + 12)
                 $rsize = [BitConverter]::ToUInt32($bytes, $s + 16)
                 $rptr  = [BitConverter]::ToUInt32($bytes, $s + 20)
-                $sections += ,@($vaddr, [Math]::Max($vsize, $rsize), $rptr)
+                # Use VirtualSize, as the loader does. Godot's embedded data section has a tiny
+                # VirtualSize and a huge raw size that would otherwise cover .idata's RVA.
+                $span = if ($vsize -ne 0) { $vsize } else { $rsize }
+                $sections += ,@($vaddr, $span, $rptr)
             }
             $rvaToOff = {
                 param([uint32]$rva)

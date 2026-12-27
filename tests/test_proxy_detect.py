@@ -11,11 +11,12 @@ WRAPPER = ROOT / "bin" / "speedmod-run"
 FILE_ALIGN = 0x200
 
 
-def build_pe(imports, embedded_pck):
+def build_pe(imports, embedded_pck, zero_vsize=False):
     """A minimal PE32+ whose import table names `imports`.
 
     With embedded_pck, a section shaped like Godot's embedded data file sits before
     .idata: VirtualSize 8, but a raw size large enough to cover .idata's RVA.
+    With zero_vsize, .idata has VirtualSize 0, as some older linkers write.
     """
     sections = [(b".text", 0x1000, 0x200, b"\xc3")]
     if embedded_pck:
@@ -31,7 +32,7 @@ def build_pe(imports, embedded_pck):
         names += dll.encode() + b"\0"
     descriptors += b"\0" * 20
     idata = descriptors + names
-    sections.append((b".idata", idata_rva, len(idata), idata))
+    sections.append((b".idata", idata_rva, 0 if zero_vsize else len(idata), idata))
 
     header_size = FILE_ALIGN
     body = b""
@@ -68,20 +69,22 @@ def detect(exe):
 
 
 CASES = [
-    (["KERNEL32.dll", "dwmapi.dll"], False, "dwmapi"),
-    (["KERNEL32.dll", "dwmapi.dll"], True, "dwmapi"),
-    (["VERSION.dll", "dwmapi.dll"], True, "version"),
-    (["KERNEL32.dll"], True, None),
+    (["KERNEL32.dll", "dwmapi.dll"], False, False, "dwmapi"),
+    (["KERNEL32.dll", "dwmapi.dll"], True, False, "dwmapi"),
+    (["VERSION.dll", "dwmapi.dll"], True, False, "version"),
+    (["KERNEL32.dll"], True, False, None),
+    (["KERNEL32.dll", "dwmapi.dll"], False, True, "dwmapi"),
 ]
 
 failed = 0
 with tempfile.TemporaryDirectory() as tmp:
-    for i, (imports, pck, expected) in enumerate(CASES):
+    for i, (imports, pck, zero_vsize, expected) in enumerate(CASES):
         exe = pathlib.Path(tmp) / f"case{i}.exe"
-        exe.write_bytes(build_pe(imports, pck))
+        exe.write_bytes(build_pe(imports, pck, zero_vsize))
         got = detect(exe)
         status = "ok" if got == expected else "FAIL"
         failed += got != expected
-        print(f"[{status}] imports={imports} embedded_pck={pck}: expected {expected}, got {got}")
+        print(f"[{status}] imports={imports} embedded_pck={pck} zero_vsize={zero_vsize}: "
+              f"expected {expected}, got {got}")
 
 sys.exit(1 if failed else 0)
